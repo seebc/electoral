@@ -571,33 +571,39 @@ function createQueryBuilder(tableName: string) {
     }
 
     const rows = await fetchSheet(sheetName);
-    let transformedRows = rows.map(row => transformKeysToSnakeCase(row));
-
-    for (const f of filters) {
-      transformedRows = transformedRows.filter(row =>
-        String(row[f.field]) === String(f.value)
-      );
-    }
+    const allRows = rows.map(row => transformKeysToSnakeCase(row));
 
     if (queryAction === 'delete') {
-      const count = rows.length - transformedRows.length;
-      if (count > 0) {
+      const matchesAll = (row: any) =>
+        filters.length > 0 && filters.every(f => String(row[f.field]) === String(f.value));
+      const remainingRows = allRows.filter(row => !matchesAll(row));
+      const deletedCount = allRows.length - remainingRows.length;
+      if (deletedCount > 0) {
         try {
           const headers = rows.length > 0 ? Object.keys(rows[0]) : [];
-          const endCol = colIndexToLetter(Math.max(headers.length - 1, 25));
-          await apiRequest('POST', `values/${sheetName}!A:${endCol}:clear`);
           if (headers.length > 0) {
-            const values = [headers, ...transformedRows.map(r => headers.map(h => r[h] ?? ''))];
+            const endCol = colIndexToLetter(headers.length - 1);
+            const values = [headers, ...remainingRows.map(r => headers.map(h => r[h] ?? ''))];
             await apiRequest('PUT', `values/${sheetName}!A1:${endCol}${values.length}?valueInputOption=RAW`, { values });
+            if (allRows.length > remainingRows.length) {
+              await apiRequest('POST', `values/${sheetName}!A${values.length + 1}:${endCol}${allRows.length + 1}:clear`);
+            }
           }
-          console.log(`[Delete] ${sheetName}: ${count} fila(s) eliminada(s)`);
+          console.log(`[Delete] ${sheetName}: ${deletedCount} fila(s) eliminada(s)`);
         } catch (e: any) {
           console.warn('[Delete] Error al sincronizar con Google Sheets:', e);
           return { data: null, error: e };
         }
       }
       clearCache(sheetName);
-      return { data: transformedRows, error: null };
+      return { data: remainingRows, error: null };
+    }
+
+    let transformedRows = allRows;
+    for (const f of filters) {
+      transformedRows = transformedRows.filter(row =>
+        String(row[f.field]) === String(f.value)
+      );
     }
 
     const result = singleResult ? (transformedRows[0] || null) : transformedRows;
