@@ -2454,6 +2454,15 @@ export default function App() {
 
             {/* ============ RUTAS LIST ============ */}
             {activeTab === 'rutas_list' && (() => {
+              const rgByRutaName = new Map<string, RepresentanteGeneral>();
+              for (const rg of representantesGenerales) {
+                const rKey = String((rg as any).ruta || '').trim().toUpperCase();
+                if (rKey) rgByRutaName.set(rKey, rg);
+              }
+              const resolveRutaRg = (ruta: any) =>
+                representantesGenerales.find(r => String(r.id) === String(ruta.representante_general_id)) ||
+                rgByRutaName.get(String(ruta.nombre_ruta || '').trim().toUpperCase());
+
               const hasActiveRutaFilter = !!(
                 searchTerm.trim() ||
                 rutasMunicipioFilter ||
@@ -2467,7 +2476,7 @@ export default function App() {
                   if (rutasDlFilter && String(ruta.dl_id || '') !== rutasDlFilter) return false;
                   const q = searchTerm.trim().toLowerCase();
                   if (!q) return true;
-                  const rg = representantesGenerales.find(r => String(r.id) === String(ruta.representante_general_id));
+                  const rg = resolveRutaRg(ruta);
                   const rgName = rg ? `${rg.nombre || ''} ${rg.apellido_paterno || ''} ${rg.apellido_materno || ''}`.toLowerCase() : '';
                   const munName = String(municipios.find(m => String(m.id) === String(ruta.municipio_id))?.municipio || '').toLowerCase();
                   return (
@@ -2488,7 +2497,7 @@ export default function App() {
                   'Municipio', 'DF', 'DL', 'Total Casillas', 'Casillas Asignadas'
                 ];
                 const rows = filteredRutas.map(ruta => {
-                  const rg = representantesGenerales.find(r => String(r.id) === String(ruta.representante_general_id));
+                  const rg = resolveRutaRg(ruta);
                   const mun = municipios.find(m => String(m.id) === String(ruta.municipio_id))?.municipio || '';
                   const dfObj = distritosFederales.find(d => String(d.id) === String(ruta.df_id));
                   const dlObj = distritosLocales.find(d => String(d.id) === String(ruta.dl_id));
@@ -2526,12 +2535,6 @@ export default function App() {
                 downloadCsvFile(filename, headers, rows);
                 toast.success(`Exportadas ${filteredRutas.length} rutas a CSV`);
               };
-
-              const rgByRutaName = new Map<string, RepresentanteGeneral>();
-              for (const rg of representantesGenerales) {
-                const rKey = String((rg as any).ruta || '').trim().toUpperCase();
-                if (rKey) rgByRutaName.set(rKey, rg);
-              }
 
               const rutasPendientesSync = rutas.filter(rt => {
                 const rKey = String(rt.nombre_ruta || '').trim().toUpperCase();
