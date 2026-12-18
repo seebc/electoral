@@ -1,7 +1,7 @@
 import bcrypt from 'bcryptjs';
 
-const SPREADSHEET_ID = import.meta.env.VITE_SPREADSHEET_ID || '16Xkow8EIvGtgiKS9smrHJmr35Ogq5wEvQVHOtxbAqwo';
-const API_KEY = import.meta.env.VITE_GOOGLE_SHEETS_API_KEY || 'AIzaSyDDEx2TV3j_n0lCYRwON1jt8Bizi8sY_UE';
+const SPREADSHEET_ID = import.meta.env.VITE_SPREADSHEET_ID || '';
+const API_KEY = import.meta.env.VITE_GOOGLE_SHEETS_API_KEY || '';
 const CLIENT_ID = '231708164370-ct7ainjigif34dngi1o23of8uv7di1ig.apps.googleusercontent.com';
 
 const SCOPES = 'https://www.googleapis.com/auth/spreadsheets';
@@ -49,11 +49,19 @@ function getTokenClient(): Promise<string> {
 
 async function apiRequest(method: string, urlPath: string, body?: any): Promise<any> {
   const useToken = method !== 'GET' || !!oauthToken;
-  const separator = urlPath.includes('?') ? '&' : '?';
-  const url = `https://sheets.googleapis.com/v4/spreadsheets/${SPREADSHEET_ID}/${urlPath}${useToken ? '' : `${separator}key=${API_KEY}`}`;
+  
+  // Apuntar al backend relativo
+  const url = `/api/sheets/${urlPath}`;
 
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
 
+  // Incluir el JWT de nuestra app
+  const appToken = localStorage.getItem('seebc_token');
+  if (appToken) {
+    headers['X-App-Authorization'] = appToken;
+  }
+
+  // Incluir el token de OAuth de Google para operaciones de escritura
   if (useToken) {
     try {
       const token = await getTokenClient();
@@ -63,14 +71,37 @@ async function apiRequest(method: string, urlPath: string, body?: any): Promise<
     }
   }
 
-  const res = await fetch(url, { method, headers, body: body ? JSON.stringify(body) : undefined });
+  try {
+    const res = await fetch(url, { method, headers, body: body ? JSON.stringify(body) : undefined });
+    if (res.ok) return res.json();
 
-  if (!res.ok) {
+    // Si el proxy local /api no está corriendo (404/500/502/503) y hay llaves en .env, usar Google Sheets directo
+    if (SPREADSHEET_ID && (useToken || API_KEY) && [404, 500, 502, 503, 504].includes(res.status)) {
+      const separator = urlPath.includes('?') ? '&' : '?';
+      const directUrl = `https://sheets.googleapis.com/v4/spreadsheets/${SPREADSHEET_ID}/${urlPath}${useToken ? '' : `${separator}key=${API_KEY}`}`;
+      const directHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (headers['Authorization']) directHeaders['Authorization'] = headers['Authorization'];
+      const directRes = await fetch(directUrl, { method, headers: directHeaders, body: body ? JSON.stringify(body) : undefined });
+      if (directRes.ok) return directRes.json();
+      const directErr = await directRes.text();
+      throw new Error(`Google API error ${directRes.status}: ${directErr}`);
+    }
+
     const errText = await res.text();
-    throw new Error(`Google API error ${res.status}: ${errText}`);
+    throw new Error(`Backend API error ${res.status}: ${errText}`);
+  } catch (err: any) {
+    if (SPREADSHEET_ID && (useToken || API_KEY) && err?.name === 'TypeError') {
+      const separator = urlPath.includes('?') ? '&' : '?';
+      const directUrl = `https://sheets.googleapis.com/v4/spreadsheets/${SPREADSHEET_ID}/${urlPath}${useToken ? '' : `${separator}key=${API_KEY}`}`;
+      const directHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (headers['Authorization']) directHeaders['Authorization'] = headers['Authorization'];
+      const directRes = await fetch(directUrl, { method, headers: directHeaders, body: body ? JSON.stringify(body) : undefined });
+      if (directRes.ok) return directRes.json();
+      const directErr = await directRes.text();
+      throw new Error(`Google API error ${directRes.status}: ${directErr}`);
+    }
+    throw err;
   }
-
-  return res.json();
 }
 
 function colIndexToLetter(index: number): string {
@@ -331,9 +362,7 @@ function transformKeysToSnakeCase(obj: any): any {
   return newObj;
 }
 
-function delay(ms: number) {
-  return new Promise(r => setTimeout(r, ms));
-}
+// Funciones utilitarias limpiadas
 
 async function saveRecordInSheet(sheetName: string, idField: string, idVal: number | null, payload: any): Promise<any> {
   const data = await apiRequest('GET', `values/${sheetName}!A:ZZ?alt=json`);
@@ -576,7 +605,7 @@ function createQueryBuilder(tableName: string) {
   };
 
   const builder: any = {
-    select(columns?: string) { queryAction = 'select'; return builder; },
+    select(_columns?: string) { queryAction = 'select'; return builder; },
     eq(field: string, value: any) { filters.push({ field, value }); return builder; },
     single() { singleResult = true; return builder; },
     delete() { queryAction = 'delete'; return builder; },
@@ -615,36 +644,34 @@ export const sheetsClient = {
 
   auth: {
     signInWithPassword: async (credentials: { email: string; password: string }) => {
-      await delay(800);
-      const { data: usuarios } = await sheetsClient.from('usuarios').select();
-      const username = credentials.email.split('@')[0];
-      const user = (usuarios as any[])?.find(
-        (u: any) => String(u.usuario).toLowerCase() === username.toLowerCase()
-      );
-      if (!user) {
-        return { data: { user: null, session: null }, error: { message: 'Credenciales no válidas.' } as any };
+      try {
+        const res = await fetch('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(credentials)
+        });
+        
+        const data = await res.json();
+        if (!res.ok) {
+          return { data: { user: null, session: null }, error: { message: data.error || 'Credenciales no válidas.' } as any };
+        }
+        
+        // Guardar el JWT Token
+        localStorage.setItem('seebc_token', data.token);
+        
+        return {
+          data: {
+            user: { id: data.user.id, email: data.user.usuario, user_metadata: { usuario: data.user.usuario, rol: data.user.rol }, ...data.user },
+            session: { access_token: data.token, refresh_token: '', expires_at: 0, expires_in: 0, token_type: 'bearer' }
+          },
+          error: null
+        };
+      } catch (e) {
+        return { data: { user: null, session: null }, error: { message: 'Error al conectar con el servidor de autenticación.' } as any };
       }
-
-      // Validación segura con bcrypt
-      const isMatch = user.contrasena && (
-        user.contrasena.startsWith('$2')
-          ? bcrypt.compareSync(credentials.password, user.contrasena)
-          : user.contrasena === credentials.password
-      );
-      if (!isMatch) {
-        return { data: { user: null, session: null }, error: { message: 'Credenciales no válidas.' } as any };
-      }
-
-      return {
-        data: {
-          user: { id: user.user_id || user.id, email: username, user_metadata: { usuario: user.usuario, rol: user.rol } },
-          session: { access_token: user.user_id || user.id, refresh_token: '', expires_at: 0, expires_in: 0, token_type: 'bearer' }
-        },
-        error: null
-      };
     },
     signOut: async () => { oauthToken = null; return { error: null }; },
-    onAuthStateChange: (callback: (event: string, session: any) => void) => {
+    onAuthStateChange: (_callback: (event: string, session: any) => void) => {
       return { data: { subscription: { unsubscribe: () => {} } } };
     },
     getSession: async () => { return { data: { session: null }, error: null }; }
@@ -652,13 +679,38 @@ export const sheetsClient = {
 
   rpc: async (functionName: string, params: any): Promise<any> => {
     if (functionName === 'validate_login') {
-      await delay(800);
+      try {
+        const res = await fetch('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: params.p_usuario, password: params.p_contrasena })
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data.user) {
+            localStorage.setItem('seebc_token', data.token);
+            const normalizedRol =
+              String(data.user.rol) === '1' || String(data.user.rol).toUpperCase() === 'ADMIN'
+                ? 'ADMIN'
+                : String(data.user.rol) === '2' || String(data.user.rol).toUpperCase() === 'CAPTURISTA'
+                  ? 'CAPTURISTA'
+                  : (data.user.rol || 'CAPTURISTA');
+            return { data: { ...data.user, rol: normalizedRol }, error: null };
+          }
+        }
+        if (res.status === 401 || res.status === 403) {
+          const errData = await res.json().catch(() => ({}));
+          return { data: null, error: { message: errData.error || 'Credenciales no válidas.' } };
+        }
+      } catch {
+        // Backend local no disponible; usar validación directa contra hoja USUARIOS
+      }
+
       const { data: usuarios } = await sheetsClient.from('usuarios').select();
       const user = (usuarios as any[])?.find(
         (u: any) => String(u.usuario).toLowerCase() === String(params.p_usuario).toLowerCase()
       );
 
-      // Validación segura con bcrypt
       const isMatch = user && user.contrasena && (
         user.contrasena.startsWith('$2')
           ? bcrypt.compareSync(params.p_contrasena, user.contrasena)
@@ -673,8 +725,14 @@ export const sheetsClient = {
               ? 'CAPTURISTA'
               : (user.rol || 'CAPTURISTA');
         return {
-          data: { id: user.id, usuario: user.usuario, nombre_completo: user.nombre_completo || user.usuario,
-            rol: normalizedRol, user_id: user.user_id, municipio: user.municipio },
+          data: {
+            id: user.id,
+            usuario: user.usuario,
+            nombre_completo: user.nombre_completo || user.usuario,
+            rol: normalizedRol,
+            user_id: user.user_id,
+            municipio: user.municipio
+          },
           error: null
         };
       }
