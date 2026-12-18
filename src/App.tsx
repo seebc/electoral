@@ -1,5 +1,5 @@
-import React, { useState, useEffect, useCallback } from 'react';
-import { sheetsClient } from './sheetsClient';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { sheetsClient, clearCache } from './sheetsClient';
 import { 
   Users, 
   Search, 
@@ -26,10 +26,14 @@ import {
   Bell,
   TrendingUp,
   Menu,
-  X
+  X,
+  Upload,
+  Download
 } from 'lucide-react';
 import { toast, Toaster } from 'react-hot-toast';
 import { Tables } from './database.types';
+import { ImportarGenerales } from './components/ImportarGenerales';
+import { ImportarEntidad } from './components/ImportarEntidad';
 
 type Casilla = Tables<'casillas'>;
 type DistritoFederal = Tables<'df'>;
@@ -48,6 +52,45 @@ import { useSessionTimeout } from './hooks/useSessionTimeout';
 
 // --- Constantes y Validaciones ---
 const CLAVE_ELECTOR_REGEX = /^[A-Z]{6}\d{8}[HM]\d{3}$/;
+
+function sanitizeFilenamePart(value: string): string {
+  return value
+    .trim()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-zA-Z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+}
+
+function buildExportFilename(
+  section: 'generales' | 'rep_casillas' | 'casillas' | 'rutas',
+  filters: { municipio?: string; df?: string; dl?: string; search?: string }
+): string {
+  const parts: string[] = [section];
+  if (filters.municipio) parts.push(sanitizeFilenamePart(filters.municipio));
+  if (filters.df) parts.push(`DF${sanitizeFilenamePart(filters.df)}`);
+  if (filters.dl) parts.push(`DL${sanitizeFilenamePart(filters.dl)}`);
+  if (filters.search?.trim()) parts.push(`filtro_${sanitizeFilenamePart(filters.search).slice(0, 24)}`);
+  parts.push(new Date().toISOString().slice(0, 10));
+  return `${parts.filter(Boolean).join('_')}.csv`;
+}
+
+function downloadCsvFile(filename: string, headers: string[], rows: unknown[][]): void {
+  const esc = (v: unknown) => {
+    const s = String(v ?? '');
+    return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  const lines = [headers.map(esc).join(','), ...rows.map(r => r.map(esc).join(','))];
+  const blob = new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
 
 // --- Interfaces de Formulario ---
 interface RGFormData {
@@ -73,6 +116,12 @@ interface RGFormData {
   autoriza_propaganda: boolean;
   tipo_propaganda: 'Ninguno' | 'Lona' | 'Pinta de Barda' | 'Otro';
   firma_capturada: boolean;
+  curp?: string;
+  fecha_captura?: string;
+  banco?: string;
+  clabe?: string;
+  capturado_por?: string;
+  ruta?: string;
 }
 
 interface RCFormData extends RGFormData {
@@ -111,6 +160,7 @@ class ErrorBoundary extends React.Component<{ children: React.ReactNode }, { has
 export default function App() {
   // --- Estados de Sesión ---
   const [currentUser, setCurrentUser] = useState<UsuarioManual | null>(null);
+  const isAdmin = currentUser?.rol === 'ADMIN' || String(currentUser?.rol) === '1';
   const [authChecking, setAuthChecking] = useState(true);
 
   // --- Estados de Datos ---
@@ -126,9 +176,19 @@ export default function App() {
   const [isLoading, setIsLoading] = useState(true);
 
   // --- UI y Navegación ---
-  const [activeTab, setActiveTab] = useState<'dashboard' | 'generales' | 'casilla' | 'listado_rg' | 'listado_rc' | 'casillas_form' | 'casillas_list' | 'rutas_form' | 'rutas_list' | 'reporte_rutas' | 'usuarios_mgmt' | 'usuarios_list'>('dashboard');
+  const [activeTab, setActiveTab] = useState<'dashboard' | 'generales' | 'importar_rg' | 'casilla' | 'importar_rc' | 'listado_rg' | 'listado_rc' | 'casillas_form' | 'casillas_list' | 'importar_casillas' | 'rutas_form' | 'rutas_list' | 'importar_rutas' | 'reporte_rutas' | 'usuarios_mgmt' | 'usuarios_list'>('dashboard');
   const [searchTerm, setSearchTerm] = useState('');
+  const [rgMunicipioFilter, setRgMunicipioFilter] = useState('');
+  const [rgDfFilter, setRgDfFilter] = useState('');
+  const [rgDlFilter, setRgDlFilter] = useState('');
+  const [casillasMunicipioFilter, setCasillasMunicipioFilter] = useState('');
+  const [casillasDfFilter, setCasillasDfFilter] = useState('');
+  const [casillasDlFilter, setCasillasDlFilter] = useState('');
+  const [rutasMunicipioFilter, setRutasMunicipioFilter] = useState('');
+  const [rutasDfFilter, setRutasDfFilter] = useState('');
+  const [rutasDlFilter, setRutasDlFilter] = useState('');
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const lastFetchRef = useRef<number>(0);
 
   // --- Estados de Validación ---
   const [credencialValidacion, setCredencialValidacion] = useState('');
@@ -144,7 +204,8 @@ export default function App() {
     nombre: '', apellido_paterno: '', apellido_materno: '', clave_elector: '', numero_credencial: '', cic: '',
     municipio_id: '', df_id: '', dl_id: '', seccion_id: '', credencial_vigente: true, es_militante: false,
     calle: '', num_ext: '', num_int: '', colonia: '', codigo_postal: '', telefono: '', correo_electronico: '',
-    autoriza_propaganda: false, tipo_propaganda: 'Ninguno', firma_capturada: false
+    autoriza_propaganda: false, tipo_propaganda: 'Ninguno', firma_capturada: false,
+    curp: '', fecha_captura: '', banco: '', clabe: '', capturado_por: '', ruta: ''
   });
 
   const [rcForm, setRcForm] = useState<RCFormData>({
@@ -229,11 +290,32 @@ export default function App() {
 
   useSessionTimeout(handleLogout, !!currentUser);
 
-  // --- Carga de Datos ---
-  const fetchData = async () => {
+  useEffect(() => {
     if (!currentUser) return;
-    setIsLoading(true);
-    toast.loading('Cargando datos...', { id: 'fetch' });
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === 'hidden') return;
+      if (Date.now() - lastFetchRef.current > 30000) {
+        fetchData({ force: true, silent: true });
+      }
+    };
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    return () => {
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+    };
+  }, [currentUser]);
+
+  // --- Carga de Datos ---
+  const fetchData = async (options?: { force?: boolean; silent?: boolean }) => {
+    if (!currentUser) return;
+    const force = options?.force ?? false;
+    const silent = options?.silent ?? false;
+    if (force) clearCache();
+    if (!silent) {
+      setIsLoading(true);
+      toast.loading('Cargando datos...', { id: 'fetch' });
+    }
 
     let loadedCount = { rg: 0, rc: 0 };
 
@@ -265,12 +347,26 @@ export default function App() {
 
       let rgData = rgRes.data || [];
       let rcData = rcRes.data || [];
-      let rutasData = rutasRes.data || [];
+      let rutasData = (rutasRes.data || []).map((rt: any) => {
+        const rawCas = rt.casillas_asignada ?? rt.casillas_asignadas ?? [];
+        let parsedCas: number[] = [];
+        if (Array.isArray(rawCas)) {
+          parsedCas = rawCas.map(Number).filter(n => !isNaN(n));
+        } else if (typeof rawCas === 'string' && rawCas.trim()) {
+          try {
+            const j = JSON.parse(rawCas);
+            if (Array.isArray(j)) parsedCas = j.map(Number).filter(n => !isNaN(n));
+          } catch {
+            parsedCas = rawCas.split(',').map(s => Number(s.trim())).filter(n => !isNaN(n) && n > 0);
+          }
+        }
+        return { ...rt, casillas_asignada: parsedCas };
+      });
       let casData = casRes.data || [];
       loadedCount = { rg: rgData.length, rc: rcData.length };
 
       const userMunicipio = (currentUser as any)?.municipio;
-      if (userMunicipio && currentUser?.rol !== 'ADMIN') {
+      if (userMunicipio && !isAdmin) {
         rgData = rgData.filter((r: any) => String(r.municipio_id) === String(userMunicipio));
         rcData = rcData.filter((r: any) => {
           const cas = casData.find((c: any) => String(c.casilla_id) === String(r.casilla_id));
@@ -284,17 +380,40 @@ export default function App() {
       setRepresentantesCasilla(rcData);
       setRutas(rutasData);
       setCasillas(casData);
+      lastFetchRef.current = Date.now();
     } catch (error: any) {
       console.error("Error fetching data:", error);
-      toast.error('Error al cargar datos: ' + (error?.message || ''), { id: 'fetch' });
+      if (!silent) {
+        toast.error('Error al cargar datos: ' + (error?.message || ''), { id: 'fetch' });
+      }
     } finally {
-      setIsLoading(false);
-      toast.dismiss('fetch');
+      if (!silent) {
+        setIsLoading(false);
+        toast.dismiss('fetch');
+      }
     }
   };
 
   const handleTabClick = useCallback((itemId: string) => {
+    const adminOnlyTabs = new Set([
+      'generales', 'importar_rg',
+      'casilla', 'importar_rc',
+      'casillas_form', 'importar_casillas',
+      'rutas_form', 'importar_rutas',
+      'usuarios_mgmt',
+    ]);
+    if (!isAdmin && adminOnlyTabs.has(itemId)) {
+      toast.error('Solo un administrador puede acceder a formularios o importación');
+      return;
+    }
     setActiveTab(itemId as any);
+    setSearchTerm('');
+    if (
+      ['dashboard', 'listado_rg', 'listado_rc', 'casillas_list', 'rutas_list'].includes(itemId) &&
+      Date.now() - lastFetchRef.current > 15000
+    ) {
+      fetchData({ force: true, silent: true });
+    }
     setSidebarOpen(false);
     setEditingRgId(null);
     setEditingRcId(null);
@@ -311,7 +430,8 @@ export default function App() {
         nombre: '', apellido_paterno: '', apellido_materno: '', clave_elector: '', numero_credencial: '', cic: '',
         municipio_id: '', df_id: '', dl_id: '', seccion_id: '', credencial_vigente: true, es_militante: false,
         calle: '', num_ext: '', num_int: '', colonia: '', codigo_postal: '', telefono: '', correo_electronico: '',
-        autoriza_propaganda: false, tipo_propaganda: 'Ninguno' as any, firma_capturada: false
+        autoriza_propaganda: false, tipo_propaganda: 'Ninguno' as any, firma_capturada: false,
+        curp: '', fecha_captura: '', banco: '', clabe: '', capturado_por: '', ruta: ''
       });
     } else if (itemId === 'casilla') {
       setRcForm({
@@ -337,25 +457,33 @@ export default function App() {
       setUserForm({ usuario: '', nombre_completo: '', password: '', rol: 'CAPTURISTA', municipio: '' });
       setShowUserPassword(false);
     }
-  }, [editingRutaId]);
+  }, [editingRutaId, isAdmin]);
 
   // --- Handlers RG ---
   const handleEditRg = (rg: any) => {
+    if (!isAdmin) { toast.error('Solo un administrador puede editar registros'); return; }
+    const seccionObj = secciones.find(s => String(s.id) === String(rg.seccion_id));
     setEditingRgId(rg.id);
     setRgForm({
       nombre: rg.nombre, apellido_paterno: rg.apellido_paterno, apellido_materno: rg.apellido_materno || '',
       clave_elector: rg.clave_elector, numero_credencial: rg.numero_credencial || '', cic: rg.cic || '',
-      municipio_id: String(rg.municipio_id || rg.seccion_id || ''),
+      municipio_id: String(rg.municipio_id || seccionObj?.municipio_id || ''),
       df_id: String(rg.df_id || ''), dl_id: String(rg.dl_id || ''), seccion_id: String(rg.seccion_id || ''),
-      credencial_vigente: rg.credencial_vigente, es_militante: rg.es_militante,
+      credencial_vigente: rg.credencial_vigente === true || String(rg.credencial_vigente).toUpperCase() === 'TRUE',
+      es_militante: rg.es_militante === true || String(rg.es_militante).toUpperCase() === 'TRUE',
       calle: rg.calle || '', num_ext: rg.num_ext || '', num_int: rg.num_int || '', colonia: rg.colonia || '',
       codigo_postal: rg.codigo_postal || '', telefono: rg.telefono || '', correo_electronico: rg.correo_electronico || '',
-      autoriza_propaganda: rg.autoriza_propaganda, tipo_propaganda: rg.tipo_propaganda || 'Ninguno', firma_capturada: rg.firma_capturada || false
+      autoriza_propaganda: rg.autoriza_propaganda === true || String(rg.autoriza_propaganda).toUpperCase() === 'TRUE',
+      tipo_propaganda: rg.tipo_propaganda || 'Ninguno',
+      firma_capturada: rg.firma_capturada === true || String(rg.firma_capturada).toUpperCase() === 'TRUE',
+      curp: rg.curp || '', fecha_captura: rg.fecha_captura || '', banco: rg.banco || '', clabe: rg.clabe || '',
+      capturado_por: rg.capturado_por || '', ruta: rg.ruta || ''
     });
     setActiveTab('generales');
   };
 
   const handleDeleteRg = async (id: number) => {
+    if (!isAdmin) { toast.error('Solo un administrador puede eliminar registros'); return; }
     if (!confirm('¿Seguro que deseas eliminar este RG?')) return;
     try {
       const { error } = await sheetsClient.from('rg').delete().eq('id', id);
@@ -369,25 +497,46 @@ export default function App() {
 
   const handleSaveRg = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isAdmin) { toast.error('Solo un administrador puede guardar cambios'); return; }
     if (!rgForm.clave_elector || rgForm.clave_elector.length !== 18) {
       toast.error('Debes validar una clave de elector de 18 caracteres');
       return;
     }
     try {
-      const { municipio_id, ...payload } = rgForm;
       const dataToSave = {
-        ...payload,
-        df_id: parseInt(payload.df_id), dl_id: parseInt(payload.dl_id),
-        seccion_id: parseInt(payload.seccion_id) || 0, capturista_id: 1
+        ...rgForm,
+        df_id: parseInt(rgForm.df_id), dl_id: parseInt(rgForm.dl_id),
+        seccion_id: parseInt(rgForm.seccion_id) || 0,
+        municipio_id: rgForm.municipio_id || '',
+        capturista_id: 1
       };
+      let savedRgId = editingRgId;
       if (editingRgId) {
-        await sheetsClient.rpc('save_rg_secure', { p_id: editingRgId, p_payload: dataToSave });
+        const res = await sheetsClient.rpc('save_rg_secure', { p_id: editingRgId, p_payload: dataToSave });
+        if (res?.data?.id) savedRgId = Number(res.data.id);
         toast.success('RG actualizado');
       } else {
-        await sheetsClient.rpc('save_rg_secure', { p_id: null, p_payload: dataToSave });
+        const res = await sheetsClient.rpc('save_rg_secure', { p_id: null, p_payload: dataToSave });
+        if (res?.data?.id) savedRgId = Number(res.data.id);
         toast.success('RG registrado');
       }
-      setEditingRgId(null); setActiveTab('listado_rg'); fetchData();
+
+      const rutaNombre = (rgForm.ruta || '').trim().toUpperCase();
+      if (rutaNombre && savedRgId) {
+        const matchingRuta = rutas.find(
+          rt => String(rt.nombre_ruta || '').trim().toUpperCase() === rutaNombre
+        );
+        if (matchingRuta && String(matchingRuta.representante_general_id || '') !== String(savedRgId)) {
+          await sheetsClient.bulkUpsert(
+            'rutas',
+            'nombre_ruta',
+            [{ nombre_ruta: matchingRuta.nombre_ruta, representante_general_id: String(savedRgId) }],
+            { updateExisting: true, preserveExistingOnEmpty: true }
+          );
+        }
+      }
+
+      setEditingRgId(null); setActiveTab('listado_rg'); fetchData({ force: true, silent: true });
     } catch (error: any) {
       toast.error('Error: ' + (error?.message || ''));
     }
@@ -395,6 +544,7 @@ export default function App() {
 
   // --- Handlers RC ---
   const handleEditRc = (rc: any) => {
+    if (!isAdmin) { toast.error('Solo un administrador puede editar registros'); return; }
     setEditingRcId(rc.id);
     setRcForm({
       nombre: rc.nombre, apellido_paterno: rc.apellido_paterno, apellido_materno: rc.apellido_materno || '',
@@ -411,6 +561,7 @@ export default function App() {
   };
 
   const handleDeleteRc = async (id: number) => {
+    if (!isAdmin) { toast.error('Solo un administrador puede eliminar registros'); return; }
     if (!confirm('¿Seguro que deseas eliminar este RC?')) return;
     try {
       const { error } = await sheetsClient.from('rc').delete().eq('id', id);
@@ -424,6 +575,7 @@ export default function App() {
 
   const handleSaveRc = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isAdmin) { toast.error('Solo un administrador puede guardar cambios'); return; }
     if (!rcForm.clave_elector || rcForm.clave_elector.length !== 18) {
       toast.error('Debes validar una clave de elector de 18 caracteres');
       return;
@@ -450,6 +602,7 @@ export default function App() {
 
   // --- Handlers Casillas ---
   const handleEditCasilla = (cas: any) => {
+    if (!isAdmin) { toast.error('Solo un administrador puede editar registros'); return; }
     setEditingCasillaIntId(cas.casilla_id);
     setCasillaMgmtForm({
       casilla_id: String(cas.casilla_id || ''),
@@ -462,6 +615,7 @@ export default function App() {
   };
 
   const handleDeleteCasilla = async (casilla_id: number) => {
+    if (!isAdmin) { toast.error('Solo un administrador puede eliminar registros'); return; }
     if (!confirm('¿Seguro que deseas eliminar esta casilla?')) return;
     try {
       const { error } = await sheetsClient.from('casillas').delete().eq('casilla_id', casilla_id);
@@ -475,6 +629,7 @@ export default function App() {
 
   const handleSaveCasilla = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isAdmin) { toast.error('Solo un administrador puede guardar cambios'); return; }
     try {
       const dataToSave = {
         casilla: casillaMgmtForm.casilla,
@@ -496,6 +651,7 @@ export default function App() {
 
   // --- Handlers Rutas ---
   const handleEditRuta = (ruta: any) => {
+    if (!isAdmin) { toast.error('Solo un administrador puede editar registros'); return; }
     setEditingRutaId(ruta.id);
     setRutaForm({
       nombre_ruta: ruta.nombre_ruta,
@@ -509,6 +665,7 @@ export default function App() {
   };
 
   const handleDeleteRuta = async (id: number) => {
+    if (!isAdmin) { toast.error('Solo un administrador puede eliminar registros'); return; }
     if (!confirm('¿Seguro que deseas eliminar esta ruta?')) return;
     try {
       const { error } = await sheetsClient.from('rutas').delete().eq('id', id);
@@ -522,6 +679,7 @@ export default function App() {
 
   const handleSaveRuta = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isAdmin) { toast.error('Solo un administrador puede guardar cambios'); return; }
     try {
       const dataToSave = {
         nombre_ruta: rutaForm.nombre_ruta,
@@ -548,6 +706,7 @@ export default function App() {
   // --- Handler Usuarios ---
   const handleSaveUser = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isAdmin) { toast.error('Solo un administrador puede gestionar usuarios'); return; }
     if (!userForm.usuario || (!editingUserId && !userForm.password)) {
       toast.error('Usuario y contraseña requeridos');
       return;
@@ -580,6 +739,7 @@ export default function App() {
   };
 
   const handleEditUser = (u: UsuarioManual) => {
+    if (!isAdmin) { toast.error('Solo un administrador puede editar usuarios'); return; }
     setEditingUserId(u.id);
     setUserForm({
       usuario: u.usuario,
@@ -593,6 +753,7 @@ export default function App() {
   };
 
   const handleDeleteUser = async (id: number) => {
+    if (!isAdmin) { toast.error('Solo un administrador puede eliminar usuarios'); return; }
     if (id === currentUser?.id) {
       toast.error('No puedes eliminar tu propio usuario');
       return;
@@ -616,13 +777,17 @@ export default function App() {
   const tabTitles: Record<string, string> = {
     dashboard: 'Panel de Control',
     generales: editingRgId ? 'Editar Representante General' : 'Nuevo Representante General',
+    importar_rg: 'Importar / Actualizar RG',
     casilla: editingRcId ? 'Editar Rep. de Casilla' : 'Nuevo Rep. de Casilla',
+    importar_rc: 'Importar / Actualizar RC',
     listado_rg: 'Representantes Generales',
     listado_rc: 'Representantes de Casilla',
     casillas: 'Catálogo de Casillas',
+    importar_casillas: 'Importar / Actualizar Casillas',
     padron: 'Padrón Electoral',
     rutas_form: editingRutaId ? 'Editar Ruta' : 'Nueva Ruta',
     rutas_list: 'Listado de Rutas',
+    importar_rutas: 'Importar / Actualizar Rutas',
     reporte_rutas: 'Listados Operativos',
     usuarios_mgmt: 'Gestión de Usuarios',
     usuarios_list: 'Usuarios',
@@ -721,7 +886,7 @@ export default function App() {
             </div>
             <div className="hidden lg:block">
               <p className="text-sm font-semibold text-surface-800 leading-none">{currentUser?.usuario || 'Invitado'}</p>
-              <p className="text-[11px] text-surface-400 mt-0.5">{currentUser?.rol === 'ADMIN' ? 'Administrador' : 'Capturista'}</p>
+              <p className="text-[11px] text-surface-400 mt-0.5">{(currentUser?.rol === 'ADMIN' || String(currentUser?.rol) === '1') ? 'Administrador' : 'Capturista'}</p>
             </div>
           </div>
         </div>
@@ -872,24 +1037,28 @@ export default function App() {
                 <div className="card p-6">
                   <h3 className="font-semibold text-surface-800 text-sm mb-4">Acciones Rápidas</h3>
                   <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-                    <button onClick={() => handleTabClick('generales')} className="flex items-center gap-3 p-4 rounded-lg bg-surface-50 hover:bg-inst-50 transition-all group">
-                      <div className="w-9 h-9 rounded-lg bg-inst-100 flex items-center justify-center group-hover:bg-inst-200 transition-colors">
-                        <UserCircle className="w-4 h-4 text-inst-600" />
-                      </div>
-                      <span className="text-sm font-medium text-surface-700 group-hover:text-inst-700">Nuevo RG</span>
-                    </button>
-                    <button onClick={() => handleTabClick('casilla')} className="flex items-center gap-3 p-4 rounded-lg bg-surface-50 hover:bg-warning-50 transition-all group">
-                      <div className="w-9 h-9 rounded-lg bg-warning-100 flex items-center justify-center group-hover:bg-warning-200 transition-colors">
-                        <ClipboardList className="w-4 h-4 text-warning-600" />
-                      </div>
-                      <span className="text-sm font-medium text-surface-700 group-hover:text-warning-700">Nuevo RC</span>
-                    </button>
-                    <button onClick={() => handleTabClick('rutas_form')} className="flex items-center gap-3 p-4 rounded-lg bg-surface-50 hover:bg-surface-100 transition-all group">
-                      <div className="w-9 h-9 rounded-lg bg-surface-200 flex items-center justify-center group-hover:bg-surface-300 transition-colors">
-                        <Route className="w-4 h-4 text-surface-600" />
-                      </div>
-                      <span className="text-sm font-medium text-surface-700">Nueva Ruta</span>
-                    </button>
+                    {isAdmin && (
+                      <>
+                        <button onClick={() => handleTabClick('generales')} className="flex items-center gap-3 p-4 rounded-lg bg-surface-50 hover:bg-inst-50 transition-all group">
+                          <div className="w-9 h-9 rounded-lg bg-inst-100 flex items-center justify-center group-hover:bg-inst-200 transition-colors">
+                            <UserCircle className="w-4 h-4 text-inst-600" />
+                          </div>
+                          <span className="text-sm font-medium text-surface-700 group-hover:text-inst-700">Nuevo RG</span>
+                        </button>
+                        <button onClick={() => handleTabClick('casilla')} className="flex items-center gap-3 p-4 rounded-lg bg-surface-50 hover:bg-warning-50 transition-all group">
+                          <div className="w-9 h-9 rounded-lg bg-warning-100 flex items-center justify-center group-hover:bg-warning-200 transition-colors">
+                            <ClipboardList className="w-4 h-4 text-warning-600" />
+                          </div>
+                          <span className="text-sm font-medium text-surface-700 group-hover:text-warning-700">Nuevo RC</span>
+                        </button>
+                        <button onClick={() => handleTabClick('rutas_form')} className="flex items-center gap-3 p-4 rounded-lg bg-surface-50 hover:bg-surface-100 transition-all group">
+                          <div className="w-9 h-9 rounded-lg bg-surface-200 flex items-center justify-center group-hover:bg-surface-300 transition-colors">
+                            <Route className="w-4 h-4 text-surface-600" />
+                          </div>
+                          <span className="text-sm font-medium text-surface-700">Nueva Ruta</span>
+                        </button>
+                      </>
+                    )}
                     <button onClick={() => handleTabClick('reporte_rutas')} className="flex items-center gap-3 p-4 rounded-lg bg-surface-50 hover:bg-surface-100 transition-all group">
                       <div className="w-9 h-9 rounded-lg bg-surface-200 flex items-center justify-center group-hover:bg-surface-300 transition-colors">
                         <Printer className="w-4 h-4 text-surface-600" />
@@ -1072,86 +1241,287 @@ export default function App() {
             )}
 
             {/* ============ LISTADO RG ============ */}
-            {activeTab === 'listado_rg' && (
+            {activeTab === 'importar_rg' && isAdmin && (
+              <ImportarGenerales
+                catalogs={{
+                  municipios: municipios as any,
+                  distritosFederales: distritosFederales as any,
+                  distritosLocales: distritosLocales as any,
+                  secciones: secciones as any,
+                  casillas: casillas as any,
+                  representantesGenerales: representantesGenerales as any,
+                  rutas: rutas as any,
+                }}
+                onImportComplete={async () => {
+                  await fetchData({ force: true, silent: true });
+                }}
+                onBack={() => handleTabClick('listado_rg')}
+              />
+            )}
+
+            {activeTab === 'listado_rg' && (() => {
+              const hasActiveRgFilter = !!(searchTerm.trim() || rgMunicipioFilter || rgDfFilter || rgDlFilter);
+              const filteredRgs = representantesGenerales
+                .filter(rg => {
+                  const seccionObj = secciones.find(s => String(s.id) === String(rg.seccion_id));
+                  const munId = String(rg.municipio_id || seccionObj?.municipio_id || '');
+                  if (rgMunicipioFilter && munId !== rgMunicipioFilter) return false;
+                  if (rgDfFilter && String(rg.df_id || '') !== rgDfFilter) return false;
+                  if (rgDlFilter) {
+                    const selectedDlObj = distritosLocales.find(d => String(d.id) === rgDlFilter);
+                    const selectedDlNum = selectedDlObj ? String(selectedDlObj.dl) : '';
+                    const dlIdsParts = String((rg as any).dl_ids || '')
+                      .split(',')
+                      .map(s => s.trim())
+                      .filter(Boolean);
+                    const matchesDlId = String(rg.dl_id || '') === rgDlFilter;
+                    const matchesDlList = selectedDlNum !== '' && dlIdsParts.includes(selectedDlNum);
+                    if (!matchesDlId && !matchesDlList) return false;
+                  }
+                  const q = searchTerm.trim().toLowerCase();
+                  if (!q) return true;
+                  const rutaObj = rutas.find(rt => String(rt.representante_general_id) === String(rg.id));
+                  const rutaName = String(rg.ruta || rutaObj?.nombre_ruta || '').toLowerCase();
+                  const munName = String(municipios.find(m => String(m.id) === munId)?.municipio || '').toLowerCase();
+                  const fullName = `${rg.nombre || ''} ${rg.apellido_paterno || ''} ${rg.apellido_materno || ''}`.toLowerCase();
+                  return (
+                    fullName.includes(q) ||
+                    String(rg.clave_elector || '').toLowerCase().includes(q) ||
+                    String(rg.curp || '').toLowerCase().includes(q) ||
+                    String(rg.telefono || '').includes(q) ||
+                    String(rg.correo_electronico || '').toLowerCase().includes(q) ||
+                    rutaName.includes(q) ||
+                    munName.includes(q)
+                  );
+                })
+                .sort((a, b) => (a.nombre || '').localeCompare(b.nombre || ''));
+
+              const handleExportFilteredRgsCsv = () => {
+                if (filteredRgs.length === 0) {
+                  toast.error('No hay registros para exportar');
+                  return;
+                }
+                const headers = [
+                  'ID', 'Nombre', 'Apellido Paterno', 'Apellido Materno', 'Clave de Elector',
+                  'CURP', 'Teléfono', 'Correo Electrónico', 'Ruta', 'Municipio', 'Sección',
+                  'DF', 'DL', 'Banco', 'CLABE', 'Capturado Por', 'Fecha Captura'
+                ];
+                const rows = filteredRgs.map(rg => {
+                  const seccionObj = secciones.find(s => String(s.id) === String(rg.seccion_id));
+                  const munId = String(rg.municipio_id || seccionObj?.municipio_id || '');
+                  const municipio = municipios.find(m => String(m.id) === munId)?.municipio || '';
+                  const dfObj = distritosFederales.find(d => String(d.id) === String(rg.df_id));
+                  const dlObj = distritosLocales.find(d => String(d.id) === String(rg.dl_id));
+                  const rutaObj = rutas.find(rt => String(rt.representante_general_id) === String(rg.id));
+                  const rutaLabel = rg.ruta || rutaObj?.nombre_ruta || '';
+                  return [
+                    rg.id,
+                    rg.nombre || '',
+                    rg.apellido_paterno || '',
+                    rg.apellido_materno || '',
+                    rg.clave_elector || '',
+                    rg.curp || '',
+                    rg.telefono || '',
+                    rg.correo_electronico || '',
+                    rutaLabel,
+                    municipio,
+                    seccionObj?.id || (rg.seccion_id ? String(rg.seccion_id) : ''),
+                    dfObj?.df ?? '',
+                    (rg as any).dl_ids || dlObj?.dl || '',
+                    rg.banco || '',
+                    rg.clabe || '',
+                    rg.capturado_por || '',
+                    rg.fecha_captura || '',
+                  ];
+                });
+                const munFilterName = rgMunicipioFilter
+                  ? municipios.find(m => String(m.id) === rgMunicipioFilter)?.municipio || rgMunicipioFilter
+                  : '';
+                const dfFilterNum = rgDfFilter
+                  ? String(distritosFederales.find(d => String(d.id) === rgDfFilter)?.df ?? rgDfFilter)
+                  : '';
+                const dlFilterNum = rgDlFilter
+                  ? String(distritosLocales.find(d => String(d.id) === rgDlFilter)?.dl ?? rgDlFilter)
+                  : '';
+                const filename = buildExportFilename('generales', {
+                  municipio: munFilterName,
+                  df: dfFilterNum,
+                  dl: dlFilterNum,
+                  search: searchTerm,
+                });
+                downloadCsvFile(filename, headers, rows);
+                toast.success(`Exportados ${filteredRgs.length} registros a CSV`);
+              };
+
+              return (
               <div className="space-y-6 animate-fade-in-up">
                 <div className="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-4">
                   <div>
                     <h1 className="text-2xl font-bold text-surface-900">Representantes Generales</h1>
                     <p className="text-surface-500 text-sm mt-1">Administración y seguimiento de la estructura capturada</p>
                   </div>
-                  <div className="flex items-center gap-3">
-                    <span className="badge-info">{representantesGenerales.length} registros</span>
-                    <button onClick={() => handleTabClick('generales')} className="btn-primary">
-                      <UserCircle className="w-4 h-4" />
-                      Nuevo RG
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <span className="badge-info">
+                      {hasActiveRgFilter
+                        ? `${filteredRgs.length} de ${representantesGenerales.length} registros`
+                        : `${representantesGenerales.length} registros`}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleExportFilteredRgsCsv}
+                      disabled={filteredRgs.length === 0}
+                      className="btn-ghost border border-emerald-300 text-emerald-700 hover:bg-emerald-50 disabled:opacity-50"
+                    >
+                      <Download className="w-4 h-4" />
+                      Exportar CSV ({filteredRgs.length})
                     </button>
+                    {isAdmin && (
+                      <>
+                        <button onClick={() => handleTabClick('importar_rg')} className="btn-ghost border border-surface-200">
+                          <Upload className="w-4 h-4" />
+                          Importar / Actualizar
+                        </button>
+                        <button onClick={() => handleTabClick('generales')} className="btn-primary">
+                          <UserCircle className="w-4 h-4" />
+                          Nuevo RG
+                        </button>
+                      </>
+                    )}
                   </div>
+                </div>
+
+                {/* Filtros rápidos de RG */}
+                <div className="flex flex-col sm:flex-row gap-3">
+                  <div className="relative flex-1">
+                    <Search className="w-4 h-4 text-surface-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      className="input-field pl-9"
+                      placeholder="Buscar por nombre, apellidos, clave de elector, CURP, teléfono o ruta..."
+                      value={searchTerm}
+                      onChange={e => setSearchTerm(e.target.value)}
+                    />
+                  </div>
+                  <select
+                    className="select-field sm:w-48"
+                    value={rgMunicipioFilter}
+                    onChange={e => setRgMunicipioFilter(e.target.value)}
+                  >
+                    <option value="">Todos los municipios</option>
+                    {[...municipios]
+                      .sort((a, b) => (a.municipio || '').localeCompare(b.municipio || ''))
+                      .map(m => (
+                        <option key={m.id} value={String(m.id)}>
+                          {m.municipio}
+                        </option>
+                      ))}
+                  </select>
+                  <select
+                    className="select-field sm:w-36"
+                    value={rgDfFilter}
+                    onChange={e => setRgDfFilter(e.target.value)}
+                  >
+                    <option value="">Todos los DF</option>
+                    {[...distritosFederales]
+                      .sort((a, b) => Number(a.df || 0) - Number(b.df || 0))
+                      .map(d => (
+                        <option key={d.id} value={String(d.id)}>
+                          DF {d.df}
+                        </option>
+                      ))}
+                  </select>
+                  <select
+                    className="select-field sm:w-36"
+                    value={rgDlFilter}
+                    onChange={e => setRgDlFilter(e.target.value)}
+                  >
+                    <option value="">Todos los DL</option>
+                    {[...distritosLocales]
+                      .sort((a, b) => Number(a.dl || 0) - Number(b.dl || 0))
+                      .map(d => (
+                        <option key={d.id} value={String(d.id)}>
+                          DL {d.dl}
+                        </option>
+                      ))}
+                  </select>
                 </div>
 
                 <div className="table-wrapper overflow-x-auto">
                   <table className="data-table">
                     <thead>
                       <tr>
-                        <th>Nombre Completo</th>
-                        <th>Teléfono</th>
-                        <th>Correo</th>
+                        <th>Nombre / Clave / CURP</th>
+                        <th>Contacto</th>
+                        <th>Ruta</th>
                         <th>Municipio / Sección</th>
                         <th>Distritos</th>
-                        <th className="text-center">Acciones</th>
+                        {isAdmin && <th className="text-center">Acciones</th>}
                       </tr>
                     </thead>
                     <tbody>
-                      {representantesGenerales
-                        .filter(rg => 
-                          rg.nombre.toLowerCase().includes(searchTerm.toLowerCase()) || 
-                          (rg.telefono && rg.telefono.includes(searchTerm)) ||
-                          (rg.correo_electronico && rg.correo_electronico.toLowerCase().includes(searchTerm.toLowerCase()))
-                        )
-                        .sort((a, b) => a.nombre.localeCompare(b.nombre))
-                        .map((rg) => {
-                          const seccionObj = secciones.find(s => s.id === rg.seccion_id);
-                          const municipio = municipios.find(m => m.id === seccionObj?.municipio_id)?.municipio || 'N/A';
+                      {filteredRgs.map((rg) => {
+                          const seccionObj = secciones.find(s => String(s.id) === String(rg.seccion_id));
+                          const munId = String(rg.municipio_id || seccionObj?.municipio_id || '');
+                          const municipio = municipios.find(m => String(m.id) === munId)?.municipio || 'N/A';
                           const dfObj = distritosFederales.find(d => String(d.id) === String(rg.df_id));
                           const dlObj = distritosLocales.find(d => String(d.id) === String(rg.dl_id));
+                          const rutaObj = rutas.find(rt => String(rt.representante_general_id) === String(rg.id));
+                          const rutaLabel = rg.ruta || rutaObj?.nombre_ruta || 'Sin ruta';
                           
                           return (
                             <tr key={rg.id}>
                               <td>
-                                <span className="font-semibold text-surface-800 uppercase">{rg.nombre} {rg.apellido_paterno} {rg.apellido_materno || ''}</span>
+                                <div className="flex flex-col">
+                                  <span className="font-semibold text-surface-800 uppercase">{rg.nombre} {rg.apellido_paterno} {rg.apellido_materno || ''}</span>
+                                  <span className="text-[11px] text-surface-500 font-mono">{rg.clave_elector || ''}</span>
+                                  {rg.curp && <span className="text-[10px] text-surface-400 font-mono">{rg.curp}</span>}
+                                </div>
                               </td>
                               <td>
-                                <span className="text-surface-600 text-xs font-mono">{rg.telefono || 'N/A'}</span>
+                                <div className="flex flex-col">
+                                  <span className="text-surface-700 text-xs font-mono">{rg.telefono || 'N/A'}</span>
+                                  <span className="text-surface-400 text-[11px]">{rg.correo_electronico || 'Sin correo'}</span>
+                                </div>
                               </td>
                               <td>
-                                <span className="text-surface-400 text-xs">{rg.correo_electronico || 'N/A'}</span>
+                                <div className="flex flex-col">
+                                  <span className="text-xs font-medium text-surface-700">{rutaLabel}</span>
+                                  {rg.capturado_por && <span className="text-[10px] text-surface-400 truncate max-w-[160px]" title={rg.capturado_por}>{rg.capturado_por}</span>}
+                                </div>
                               </td>
                               <td>
                                 <div className="flex flex-col">
                                   <span className="text-xs font-medium text-surface-700">{municipio}</span>
-                                  <span className="text-[11px] text-surface-400">Sección {seccionObj?.id || 'N/A'}</span>
+                                  <span className="text-[11px] text-surface-400">Sección {seccionObj?.id || (rg.seccion_id ? String(rg.seccion_id) : 'N/A')}</span>
                                 </div>
                               </td>
                               <td>
-                                <div className="flex gap-1.5">
+                                <div className="flex flex-wrap gap-1.5">
                                   <span className="badge-info">DF {dfObj?.df || 'N/A'}</span>
-                                  <span className="badge-success">DL {dlObj?.dl || 'N/A'}</span>
+                                  <span className="badge-success">DL {rg.dl_ids || dlObj?.dl || 'N/A'}</span>
                                 </div>
                               </td>
-                              <td className="text-center">
-                                <div className="flex items-center justify-center gap-1">
-                                  <button onClick={() => handleEditRg(rg)} className="btn-icon" title="Editar"><Edit2 className="w-4 h-4" /></button>
-                                  <button onClick={() => handleDeleteRg(rg.id)} className="btn-icon hover:!text-danger-600 hover:!bg-danger-50" title="Eliminar"><Trash2 className="w-4 h-4" /></button>
-                                </div>
-                              </td>
+                              {isAdmin && (
+                                <td className="text-center">
+                                  <div className="flex items-center justify-center gap-1">
+                                    <button onClick={() => handleEditRg(rg)} className="btn-icon" title="Editar"><Edit2 className="w-4 h-4" /></button>
+                                    <button onClick={() => handleDeleteRg(rg.id)} className="btn-icon hover:!text-danger-600 hover:!bg-danger-50" title="Eliminar"><Trash2 className="w-4 h-4" /></button>
+                                  </div>
+                                </td>
+                              )}
                             </tr>
                           );
                         })}
-                      {representantesGenerales.length === 0 && (
+                      {filteredRgs.length === 0 && (
                         <tr>
-                          <td colSpan={6} className="text-center py-12">
+                          <td colSpan={isAdmin ? 6 : 5} className="text-center py-12">
                             <div className="flex flex-col items-center gap-3">
                               <Users className="w-10 h-10 text-surface-300" />
-                              <p className="text-sm text-surface-400">No hay representantes registrados</p>
+                              <p className="text-sm text-surface-400">
+                                {hasActiveRgFilter
+                                  ? 'No hay representantes que coincidan con los filtros aplicados'
+                                  : 'No hay representantes registrados'}
+                              </p>
                             </div>
                           </td>
                         </tr>
@@ -1160,10 +1530,11 @@ export default function App() {
                   </table>
                 </div>
               </div>
-            )}
+              );
+            })()}
 
             {/* ============ FORM RG ============ */}
-            {activeTab === 'generales' && (
+            {activeTab === 'generales' && isAdmin && (
               <div className="space-y-6 animate-fade-in-up">
                 <div>
                   <div className="flex items-center gap-2 mb-1">
@@ -1259,11 +1630,39 @@ export default function App() {
                       </div>
                     </div>
 
-                    {/* Correo electrónico */}
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    {/* Correo electrónico y datos de importación */}
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                       <div>
                         <label className="input-label">Correo Electrónico</label>
                         <input type="email" className="input-field" value={rgForm.correo_electronico} onChange={e => setRgForm({...rgForm, correo_electronico: e.target.value})} placeholder="correo@ejemplo.com" />
+                      </div>
+                      <div>
+                        <label className="input-label">CURP</label>
+                        <input type="text" maxLength={18} className="input-field font-mono uppercase" value={rgForm.curp || ''} onChange={e => setRgForm({...rgForm, curp: e.target.value.toUpperCase()})} placeholder="18 caracteres" />
+                      </div>
+                      <div>
+                        <label className="input-label">Ruta Asignada</label>
+                        <input type="text" className="input-field uppercase" value={rgForm.ruta || ''} onChange={e => setRgForm({...rgForm, ruta: e.target.value.toUpperCase()})} placeholder="Ej. MXL-02-04-PONIENTE-01" />
+                      </div>
+                    </div>
+
+                    {/* Datos bancarios y control de captura */}
+                    <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+                      <div>
+                        <label className="input-label">Banco</label>
+                        <input type="text" className="input-field uppercase" value={rgForm.banco || ''} onChange={e => setRgForm({...rgForm, banco: e.target.value.toUpperCase()})} />
+                      </div>
+                      <div>
+                        <label className="input-label">CLABE Interbancaria</label>
+                        <input type="text" maxLength={18} className="input-field font-mono" value={rgForm.clabe || ''} onChange={e => setRgForm({...rgForm, clabe: e.target.value.replace(/\D/g, '')})} placeholder="18 dígitos" />
+                      </div>
+                      <div>
+                        <label className="input-label">Capturado Por</label>
+                        <input type="text" className="input-field uppercase" value={rgForm.capturado_por || ''} onChange={e => setRgForm({...rgForm, capturado_por: e.target.value.toUpperCase()})} />
+                      </div>
+                      <div>
+                        <label className="input-label">Fecha de Captura</label>
+                        <input type="text" className="input-field font-mono" value={rgForm.fecha_captura || ''} onChange={e => setRgForm({...rgForm, fecha_captura: e.target.value})} placeholder="DD/MM/YYYY" />
                       </div>
                     </div>
 
@@ -1342,7 +1741,7 @@ export default function App() {
             )}
 
             {/* ============ FORM RC ============ */}
-            {activeTab === 'casilla' && (
+            {activeTab === 'casilla' && isAdmin && (
               <div className="space-y-6 animate-fade-in-up">
                 <div>
                   <div className="flex items-center gap-2 mb-1">
@@ -1548,19 +1947,78 @@ export default function App() {
             )}
 
             {/* ============ LISTADO RC ============ */}
-            {activeTab === 'listado_rc' && (
+            {activeTab === 'listado_rc' && (() => {
+              const filteredRcs = representantesCasilla.filter(rc =>
+                String(rc.nombre || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
+                String(rc.apellido_paterno || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
+                String(rc.clave_elector || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
+                (rc.telefono && String(rc.telefono).includes(searchTerm))
+              );
+
+              const handleExportRcCsv = () => {
+                if (filteredRcs.length === 0) {
+                  toast.error('No hay registros para exportar');
+                  return;
+                }
+                const headers = [
+                  'ID', 'Nombre', 'Apellido Paterno', 'Apellido Materno', 'Clave de Elector',
+                  'Teléfono', 'Correo Electrónico', 'Casilla', 'Tipo Nombramiento', 'RG Responsable'
+                ];
+                const rows = filteredRcs.map(rc => {
+                  const cas = casillas.find(c => String(c.casilla_id) === String(rc.casilla_id));
+                  const ruta = rutas.find(r =>
+                    Array.isArray(r.casillas_asignada) &&
+                    r.casillas_asignada.map(String).includes(String(rc.casilla_id))
+                  );
+                  const rg = ruta ? representantesGenerales.find(r => String(r.id) === String(ruta.representante_general_id)) : null;
+                  return [
+                    rc.id,
+                    rc.nombre || '',
+                    rc.apellido_paterno || '',
+                    rc.apellido_materno || '',
+                    rc.clave_elector || '',
+                    rc.telefono || '',
+                    rc.correo_electronico || '',
+                    cas?.casilla || '',
+                    rc.tipo_nombramiento || '',
+                    rg ? `${rg.nombre} ${rg.apellido_paterno}` : 'Sin asignar',
+                  ];
+                });
+                const filename = buildExportFilename('rep_casillas', { search: searchTerm });
+                downloadCsvFile(filename, headers, rows);
+                toast.success(`Exportados ${filteredRcs.length} representantes de casilla a CSV`);
+              };
+
+              return (
               <div className="space-y-6 animate-fade-in-up">
                 <div className="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-4">
                   <div>
                     <h1 className="text-2xl font-bold text-surface-900">Representantes de Casilla</h1>
                     <p className="text-surface-500 text-sm mt-1">Seguimiento de la estructura en niveles de casilla</p>
                   </div>
-                  <div className="flex items-center gap-3">
-                    <span className="badge-warning">{representantesCasilla.length} registros</span>
-                    <button onClick={() => handleTabClick('casilla')} className="btn-primary">
-                      <UserCircle className="w-4 h-4" />
-                      Nuevo RC
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <span className="badge-warning">{filteredRcs.length} registros</span>
+                    <button
+                      type="button"
+                      onClick={handleExportRcCsv}
+                      disabled={filteredRcs.length === 0}
+                      className="btn-ghost border border-emerald-300 text-emerald-700 hover:bg-emerald-50 disabled:opacity-50"
+                    >
+                      <Download className="w-4 h-4" />
+                      Exportar CSV ({filteredRcs.length})
                     </button>
+                    {isAdmin && (
+                      <>
+                        <button onClick={() => handleTabClick('importar_rc')} className="btn-ghost border border-surface-200">
+                          <Upload className="w-4 h-4" />
+                          Importar / Actualizar
+                        </button>
+                        <button onClick={() => handleTabClick('casilla')} className="btn-primary">
+                          <UserCircle className="w-4 h-4" />
+                          Nuevo RC
+                        </button>
+                      </>
+                    )}
                   </div>
                 </div>
 
@@ -1572,16 +2030,11 @@ export default function App() {
                         <th>Casilla</th>
                         <th>Tipo</th>
                         <th>RG Responsable</th>
-                        <th className="text-center">Acciones</th>
+                        {isAdmin && <th className="text-center">Acciones</th>}
                       </tr>
                     </thead>
                     <tbody>
-                      {representantesCasilla
-                        .filter(rc => 
-                          rc.nombre.toLowerCase().includes(searchTerm.toLowerCase()) || 
-                          (rc.telefono && rc.telefono.includes(searchTerm))
-                        )
-                        .map((rc) => {
+                      {filteredRcs.map((rc) => {
                           const cas = casillas.find(c => String(c.casilla_id) === String(rc.casilla_id));
                           
                           // Buscar RG dinámicamente: RC -> Sección -> Ruta -> RG 
@@ -1597,12 +2050,14 @@ export default function App() {
                               <td><span className="font-semibold text-inst-600 text-xs">{cas?.casilla || 'N/A'}</span></td>
                               <td><span className="text-xs text-surface-500">{rc.tipo_nombramiento}</span></td>
                               <td><span className="text-xs text-surface-600">{rg ? `${rg.nombre} ${rg.apellido_paterno}` : 'Sin asignar'}</span></td>
-                              <td className="text-center">
-                                <div className="flex items-center justify-center gap-1">
-                                  <button onClick={() => handleEditRc(rc)} className="btn-icon" title="Editar"><Edit2 className="w-4 h-4" /></button>
-                                  <button onClick={() => handleDeleteRc(rc.id)} className="btn-icon hover:!text-danger-600 hover:!bg-danger-50" title="Eliminar"><Trash2 className="w-4 h-4" /></button>
-                                </div>
-                              </td>
+                              {isAdmin && (
+                                <td className="text-center">
+                                  <div className="flex items-center justify-center gap-1">
+                                    <button onClick={() => handleEditRc(rc)} className="btn-icon" title="Editar"><Edit2 className="w-4 h-4" /></button>
+                                    <button onClick={() => handleDeleteRc(rc.id)} className="btn-icon hover:!text-danger-600 hover:!bg-danger-50" title="Eliminar"><Trash2 className="w-4 h-4" /></button>
+                                  </div>
+                                </td>
+                              )}
                             </tr>
                           );
                         })}
@@ -1610,10 +2065,11 @@ export default function App() {
                   </table>
                 </div>
               </div>
-            )}
+              );
+            })()}
 
             {/* ============ CASILLAS FORM ============ */}
-            {activeTab === 'casillas_form' && (
+            {activeTab === 'casillas_form' && isAdmin && (
               <div className="space-y-6 animate-fade-in-up">
                 <div className="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-4">
                   <div>
@@ -1681,19 +2137,150 @@ export default function App() {
             )}
 
             {/* ============ CASILLAS LIST ============ */}
-            {activeTab === 'casillas_list' && (
+            {activeTab === 'casillas_list' && (() => {
+              const hasActiveCasillaFilter = !!(
+                searchTerm.trim() ||
+                casillasMunicipioFilter ||
+                casillasDfFilter ||
+                casillasDlFilter
+              );
+              const filteredCasillas = casillas
+                .filter(c => {
+                  if (casillasMunicipioFilter && String(c.municipio) !== casillasMunicipioFilter) return false;
+                  if (casillasDfFilter && String(c.df) !== casillasDfFilter) return false;
+                  if (casillasDlFilter && String(c.dl) !== casillasDlFilter) return false;
+                  const q = searchTerm.trim().toLowerCase();
+                  if (!q) return true;
+                  const munName = String(municipios.find(m => String(m.id) === String(c.municipio))?.municipio || '').toLowerCase();
+                  return (
+                    String(c.casilla_id).includes(q) ||
+                    String(c.casilla || '').toLowerCase().includes(q) ||
+                    String(c.ubicación || '').toLowerCase().includes(q) ||
+                    munName.includes(q)
+                  );
+                })
+                .sort((a, b) => (Number(a.casilla_id) || 0) - (Number(b.casilla_id) || 0));
+
+              const handleExportCasillasCsv = () => {
+                if (filteredCasillas.length === 0) {
+                  toast.error('No hay casillas para exportar');
+                  return;
+                }
+                const headers = ['ID', 'Casilla', 'Municipio', 'Distrito Federal', 'Distrito Local', 'Ubicación'];
+                const rows = filteredCasillas.map(cas => [
+                  cas.casilla_id,
+                  cas.casilla || '',
+                  municipios.find(m => String(m.id) === String(cas.municipio))?.municipio || '',
+                  cas.df ? `DF ${cas.df}` : '',
+                  cas.dl ? `DL ${cas.dl}` : '',
+                  cas.ubicación || '',
+                ]);
+                const munFilterName = casillasMunicipioFilter
+                  ? municipios.find(m => String(m.id) === casillasMunicipioFilter)?.municipio || casillasMunicipioFilter
+                  : '';
+                const filename = buildExportFilename('casillas', {
+                  municipio: munFilterName,
+                  df: casillasDfFilter,
+                  dl: casillasDlFilter,
+                  search: searchTerm,
+                });
+                downloadCsvFile(filename, headers, rows);
+                toast.success(`Exportadas ${filteredCasillas.length} casillas a CSV`);
+              };
+
+              return (
               <div className="space-y-6 animate-fade-in-up">
                 <div className="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-4">
                   <div>
                     <h1 className="text-2xl font-bold text-surface-900">Catálogo de Casillas</h1>
                     <p className="text-surface-500 text-sm mt-1">Consulta de casillas electorales</p>
                   </div>
-                  <button onClick={() => setActiveTab('casillas_form')} className="btn-primary whitespace-nowrap">
-                    Nueva Casilla
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <span className="badge-info">
+                      {hasActiveCasillaFilter
+                        ? `${filteredCasillas.length} de ${casillas.length} casillas`
+                        : `${casillas.length} casillas`}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleExportCasillasCsv}
+                      disabled={filteredCasillas.length === 0}
+                      className="btn-ghost border border-emerald-300 text-emerald-700 hover:bg-emerald-50 disabled:opacity-50"
+                    >
+                      <Download className="w-4 h-4" />
+                      Exportar CSV ({filteredCasillas.length})
+                    </button>
+                    {isAdmin && (
+                      <>
+                        <button onClick={() => handleTabClick('importar_casillas')} className="btn-ghost border border-surface-200">
+                          <Upload className="w-4 h-4" />
+                          Importar / Actualizar
+                        </button>
+                        <button onClick={() => setActiveTab('casillas_form')} className="btn-primary whitespace-nowrap">
+                          Nueva Casilla
+                        </button>
+                      </>
+                    )}
+                  </div>
                 </div>
 
-                <div className="table-wrapper overflow-x-auto mt-8">
+                {/* Filtros rápidos de Casillas */}
+                <div className="flex flex-col sm:flex-row gap-3">
+                  <div className="relative flex-1">
+                    <Search className="w-4 h-4 text-surface-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      className="input-field pl-9"
+                      placeholder="Buscar por ID, casilla, ubicación o municipio..."
+                      value={searchTerm}
+                      onChange={e => setSearchTerm(e.target.value)}
+                    />
+                  </div>
+                  <select
+                    className="select-field sm:w-48"
+                    value={casillasMunicipioFilter}
+                    onChange={e => setCasillasMunicipioFilter(e.target.value)}
+                  >
+                    <option value="">Todos los municipios</option>
+                    {[...municipios]
+                      .sort((a, b) => (a.municipio || '').localeCompare(b.municipio || ''))
+                      .map(m => (
+                        <option key={m.id} value={String(m.id)}>
+                          {m.municipio}
+                        </option>
+                      ))}
+                  </select>
+                  <select
+                    className="select-field sm:w-36"
+                    value={casillasDfFilter}
+                    onChange={e => setCasillasDfFilter(e.target.value)}
+                  >
+                    <option value="">Todos los DF</option>
+                    {[...distritosFederales]
+                      .sort((a, b) => Number(a.df || 0) - Number(b.df || 0))
+                      .map(d => (
+                        <option key={d.id} value={String(d.df)}>
+                          DF {d.df}
+                        </option>
+                      ))}
+                  </select>
+                  <select
+                    className="select-field sm:w-36"
+                    value={casillasDlFilter}
+                    onChange={e => setCasillasDlFilter(e.target.value)}
+                  >
+                    <option value="">Todos los DL</option>
+                    {[...distritosLocales]
+                      .sort((a, b) => Number(a.dl || 0) - Number(b.dl || 0))
+                      .map(d => (
+                        <option key={d.id} value={String(d.dl)}>
+                          DL {d.dl}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+
+                <div className="table-wrapper overflow-x-auto">
                   <table className="data-table">
                     <thead>
                       <tr>
@@ -1703,17 +2290,11 @@ export default function App() {
                         <th>Distrito Federal</th>
                         <th>Distrito Local</th>
                         <th>Ubicación</th>
-                        <th className="text-center">Acciones</th>
+                        {isAdmin && <th className="text-center">Acciones</th>}
                       </tr>
                     </thead>
                     <tbody>
-                      {casillas
-                        .filter(c => 
-                          String(c.casilla_id).includes(searchTerm) || 
-                          (c.casilla && c.casilla.toLowerCase().includes(searchTerm.toLowerCase()))
-                        )
-                        .sort((a, b) => (a.casilla_id || 0) - (b.casilla_id || 0))
-                        .map((cas) => (
+                      {filteredCasillas.map((cas) => (
                           <tr key={cas.casilla_id}>
                             <td><span className="font-semibold text-surface-800">{cas.casilla_id}</span></td>
                             <td><span className="font-semibold text-inst-600 uppercase">{cas.casilla}</span></td>
@@ -1721,22 +2302,32 @@ export default function App() {
                             <td><span className="text-sm text-surface-600">{cas.df ? `DF ${cas.df}` : 'N/A'}</span></td>
                             <td><span className="text-sm text-surface-600">{cas.dl ? `DL ${cas.dl}` : 'N/A'}</span></td>
                             <td><span className="text-sm text-surface-600 truncate block max-w-xs" title={cas.ubicación || ''}>{cas.ubicación || '—'}</span></td>
-                            <td className="text-center">
-                              <div className="flex items-center justify-center gap-1">
-                                <button onClick={() => handleEditCasilla(cas)} className="btn-icon" title="Editar"><Edit2 className="w-4 h-4" /></button>
-                                <button onClick={() => handleDeleteCasilla(cas.casilla_id)} className="btn-icon hover:!text-danger-600 hover:!bg-danger-50" title="Eliminar"><Trash2 className="w-4 h-4" /></button>
-                              </div>
-                            </td>
+                            {isAdmin && (
+                              <td className="text-center">
+                                <div className="flex items-center justify-center gap-1">
+                                  <button onClick={() => handleEditCasilla(cas)} className="btn-icon" title="Editar"><Edit2 className="w-4 h-4" /></button>
+                                  <button onClick={() => handleDeleteCasilla(cas.casilla_id)} className="btn-icon hover:!text-danger-600 hover:!bg-danger-50" title="Eliminar"><Trash2 className="w-4 h-4" /></button>
+                                </div>
+                              </td>
+                            )}
                           </tr>
                         ))}
+                      {filteredCasillas.length === 0 && (
+                        <tr>
+                          <td colSpan={isAdmin ? 7 : 6} className="text-center py-12 text-sm text-surface-400">
+                            No hay casillas que coincidan con los filtros aplicados.
+                          </td>
+                        </tr>
+                      )}
                     </tbody>
                   </table>
                 </div>
               </div>
-            )}
+              );
+            })()}
 
             {/* ============ RUTAS FORM ============ */}
-            {activeTab === 'rutas_form' && (
+            {activeTab === 'rutas_form' && isAdmin && (
               <div className="space-y-6 animate-fade-in-up">
                 <div>
                   <h1 className="text-2xl font-bold text-surface-900">{editingRutaId ? 'Editar' : 'Registro de'} Ruta</h1>
@@ -1862,57 +2453,347 @@ export default function App() {
             )}
 
             {/* ============ RUTAS LIST ============ */}
-            {activeTab === 'rutas_list' && (
+            {activeTab === 'rutas_list' && (() => {
+              const hasActiveRutaFilter = !!(
+                searchTerm.trim() ||
+                rutasMunicipioFilter ||
+                rutasDfFilter ||
+                rutasDlFilter
+              );
+              const filteredRutas = rutas
+                .filter(ruta => {
+                  if (rutasMunicipioFilter && String(ruta.municipio_id || '') !== rutasMunicipioFilter) return false;
+                  if (rutasDfFilter && String(ruta.df_id || '') !== rutasDfFilter) return false;
+                  if (rutasDlFilter && String(ruta.dl_id || '') !== rutasDlFilter) return false;
+                  const q = searchTerm.trim().toLowerCase();
+                  if (!q) return true;
+                  const rg = representantesGenerales.find(r => String(r.id) === String(ruta.representante_general_id));
+                  const rgName = rg ? `${rg.nombre || ''} ${rg.apellido_paterno || ''} ${rg.apellido_materno || ''}`.toLowerCase() : '';
+                  const munName = String(municipios.find(m => String(m.id) === String(ruta.municipio_id))?.municipio || '').toLowerCase();
+                  return (
+                    String(ruta.nombre_ruta || '').toLowerCase().includes(q) ||
+                    rgName.includes(q) ||
+                    munName.includes(q)
+                  );
+                })
+                .sort((a, b) => String(a.nombre_ruta || '').localeCompare(String(b.nombre_ruta || '')));
+
+              const handleExportRutasCsv = () => {
+                if (filteredRutas.length === 0) {
+                  toast.error('No hay rutas para exportar');
+                  return;
+                }
+                const headers = [
+                  'ID', 'Nombre Ruta', 'RG Responsable', 'Clave Elector RG',
+                  'Municipio', 'DF', 'DL', 'Total Casillas', 'Casillas Asignadas'
+                ];
+                const rows = filteredRutas.map(ruta => {
+                  const rg = representantesGenerales.find(r => String(r.id) === String(ruta.representante_general_id));
+                  const mun = municipios.find(m => String(m.id) === String(ruta.municipio_id))?.municipio || '';
+                  const dfObj = distritosFederales.find(d => String(d.id) === String(ruta.df_id));
+                  const dlObj = distritosLocales.find(d => String(d.id) === String(ruta.dl_id));
+                  const casIds = Array.isArray(ruta.casillas_asignada) ? ruta.casillas_asignada : [];
+                  const casNames = casIds
+                    .map(cid => casillas.find(c => String(c.casilla_id) === String(cid))?.casilla || String(cid))
+                    .join(', ');
+                  return [
+                    ruta.id,
+                    ruta.nombre_ruta || '',
+                    rg ? `${rg.nombre} ${rg.apellido_paterno} ${rg.apellido_materno || ''}`.trim() : 'Sin asignar',
+                    rg?.clave_elector || '',
+                    mun,
+                    dfObj?.df ?? '',
+                    dlObj?.dl ?? '',
+                    casIds.length,
+                    casNames,
+                  ];
+                });
+                const munFilterName = rutasMunicipioFilter
+                  ? municipios.find(m => String(m.id) === rutasMunicipioFilter)?.municipio || rutasMunicipioFilter
+                  : '';
+                const dfFilterNum = rutasDfFilter
+                  ? String(distritosFederales.find(d => String(d.id) === rutasDfFilter)?.df ?? rutasDfFilter)
+                  : '';
+                const dlFilterNum = rutasDlFilter
+                  ? String(distritosLocales.find(d => String(d.id) === rutasDlFilter)?.dl ?? rutasDlFilter)
+                  : '';
+                const filename = buildExportFilename('rutas', {
+                  municipio: munFilterName,
+                  df: dfFilterNum,
+                  dl: dlFilterNum,
+                  search: searchTerm,
+                });
+                downloadCsvFile(filename, headers, rows);
+                toast.success(`Exportadas ${filteredRutas.length} rutas a CSV`);
+              };
+
+              const rgByRutaName = new Map<string, RepresentanteGeneral>();
+              for (const rg of representantesGenerales) {
+                const rKey = String((rg as any).ruta || '').trim().toUpperCase();
+                if (rKey) rgByRutaName.set(rKey, rg);
+              }
+
+              const rutasPendientesSync = rutas.filter(rt => {
+                const rKey = String(rt.nombre_ruta || '').trim().toUpperCase();
+                const rgMatch = rKey ? rgByRutaName.get(rKey) : undefined;
+                return rgMatch && String(rt.representante_general_id || '') !== String(rgMatch.id);
+              });
+
+              const handleSyncRgsToRutas = async () => {
+                if (rutasPendientesSync.length === 0) {
+                  toast.success('Todas las rutas ya tienen actualizado su RG responsable.');
+                  return;
+                }
+                const payloads = rutasPendientesSync.map(rt => {
+                  const rgMatch = rgByRutaName.get(String(rt.nombre_ruta || '').trim().toUpperCase())!;
+                  return {
+                    nombre_ruta: rt.nombre_ruta,
+                    representante_general_id: String(rgMatch.id),
+                  };
+                });
+                const toastId = toast.loading(`Actualizando RG responsable en ${payloads.length} ruta(s)...`);
+                try {
+                  const res = await sheetsClient.bulkUpsert('rutas', 'nombre_ruta', payloads, {
+                    updateExisting: true,
+                    preserveExistingOnEmpty: true,
+                  });
+                  toast.success(`Rutas actualizadas: ${res.updated}`, { id: toastId });
+                  await fetchData({ force: true, silent: true });
+                } catch (err: any) {
+                  toast.error('Error al sincronizar rutas: ' + (err?.message || ''), { id: toastId });
+                }
+              };
+
+              return (
               <div className="space-y-6 animate-fade-in-up">
                 <div className="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-4">
                   <div>
                     <h1 className="text-2xl font-bold text-surface-900">Listado de Rutas</h1>
                     <p className="text-surface-500 text-sm mt-1">Estructura de rutas asignadas</p>
                   </div>
-                  <button onClick={() => handleTabClick('rutas_form')} className="btn-primary">
-                    <Route className="w-4 h-4" />
-                    Nueva Ruta
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <span className="badge-info">
+                      {hasActiveRutaFilter
+                        ? `${filteredRutas.length} de ${rutas.length} rutas`
+                        : `${rutas.length} rutas`}
+                    </span>
+                    {isAdmin && rutasPendientesSync.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={handleSyncRgsToRutas}
+                        className="btn-ghost border border-inst-300 text-inst-700 hover:bg-inst-50"
+                      >
+                        <Users className="w-4 h-4" />
+                        Actualizar RG desde Generales ({rutasPendientesSync.length})
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleExportRutasCsv}
+                      disabled={filteredRutas.length === 0}
+                      className="btn-ghost border border-emerald-300 text-emerald-700 hover:bg-emerald-50 disabled:opacity-50"
+                    >
+                      <Download className="w-4 h-4" />
+                      Exportar CSV ({filteredRutas.length})
+                    </button>
+                    {isAdmin && (
+                      <>
+                        <button onClick={() => handleTabClick('importar_rutas')} className="btn-ghost border border-surface-200">
+                          <Upload className="w-4 h-4" />
+                          Importar / Actualizar
+                        </button>
+                        <button onClick={() => handleTabClick('rutas_form')} className="btn-primary">
+                          <Route className="w-4 h-4" />
+                          Nueva Ruta
+                        </button>
+                      </>
+                    )}
+                  </div>
                 </div>
 
-                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                  {rutas.map(ruta => {
-                    const rg = representantesGenerales.find(r => String(r.id) === String(ruta.representante_general_id));
-                    return (
-                      <div key={ruta.id} className="card p-5 hover-lift">
-                        <div className="flex justify-between items-start mb-4">
-                          <div className="w-10 h-10 bg-surface-100 rounded-lg flex items-center justify-center">
-                            <Route className="w-5 h-5 text-surface-500" />
-                          </div>
-                          <div className="flex gap-1">
-                            <button onClick={() => handleEditRuta(ruta)} className="btn-icon" title="Editar"><Edit2 className="w-4 h-4" /></button>
-                            <button onClick={() => handleDeleteRuta(ruta.id)} className="btn-icon hover:!text-danger-600 hover:!bg-danger-50" title="Eliminar"><Trash2 className="w-4 h-4" /></button>
-                          </div>
-                        </div>
-                        <h4 className="font-bold text-surface-900 uppercase">{ruta.nombre_ruta}</h4>
-                        <div className="space-y-1 mt-2">
-                          <p className="text-xs text-surface-500 flex justify-between">
-                            <span>RG:</span> 
-                            <span className="font-medium text-surface-700">{rg ? `${rg.nombre} ${rg.apellido_paterno}` : 'Sin asignar'}</span>
-                          </p>
-                          <p className="text-xs text-surface-500 flex justify-between">
-                            <span>Municipio:</span> 
-                            <span className="font-medium text-surface-700">{municipios.find(m => m.id === ruta.municipio_id)?.municipio || 'N/A'}</span>
-                          </p>
-                          <p className="text-xs text-surface-500 flex justify-between">
-                            <span>Casillas:</span> 
-                            <span className="font-medium text-surface-700">{(ruta.casillas_asignada as any[])?.length || 0}</span>
-                          </p>
-                        </div>
-                      </div>
-                    );
-                  })}
+                {/* Filtros rápidos de Rutas */}
+                <div className="flex flex-col sm:flex-row gap-3">
+                  <div className="relative flex-1">
+                    <Search className="w-4 h-4 text-surface-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      className="input-field pl-9"
+                      placeholder="Buscar por ruta, RG responsable o municipio..."
+                      value={searchTerm}
+                      onChange={e => setSearchTerm(e.target.value)}
+                    />
+                  </div>
+                  <select
+                    className="select-field sm:w-48"
+                    value={rutasMunicipioFilter}
+                    onChange={e => setRutasMunicipioFilter(e.target.value)}
+                  >
+                    <option value="">Todos los municipios</option>
+                    {[...municipios]
+                      .sort((a, b) => (a.municipio || '').localeCompare(b.municipio || ''))
+                      .map(m => (
+                        <option key={m.id} value={String(m.id)}>
+                          {m.municipio}
+                        </option>
+                      ))}
+                  </select>
+                  <select
+                    className="select-field sm:w-36"
+                    value={rutasDfFilter}
+                    onChange={e => setRutasDfFilter(e.target.value)}
+                  >
+                    <option value="">Todos los DF</option>
+                    {[...distritosFederales]
+                      .sort((a, b) => Number(a.df || 0) - Number(b.df || 0))
+                      .map(d => (
+                        <option key={d.id} value={String(d.id)}>
+                          DF {d.df}
+                        </option>
+                      ))}
+                  </select>
+                  <select
+                    className="select-field sm:w-36"
+                    value={rutasDlFilter}
+                    onChange={e => setRutasDlFilter(e.target.value)}
+                  >
+                    <option value="">Todos los DL</option>
+                    {[...distritosLocales]
+                      .sort((a, b) => Number(a.dl || 0) - Number(b.dl || 0))
+                      .map(d => (
+                        <option key={d.id} value={String(d.id)}>
+                          DL {d.dl}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+
+                <div className="table-wrapper overflow-x-auto">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>ID</th>
+                        <th>Ruta</th>
+                        <th>RG Responsable</th>
+                        <th>Municipio</th>
+                        <th>Distritos</th>
+                        <th>Casillas</th>
+                        {isAdmin && <th className="text-center">Acciones</th>}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {filteredRutas.map(ruta => {
+                        const rg =
+                          representantesGenerales.find(r => String(r.id) === String(ruta.representante_general_id)) ||
+                          rgByRutaName.get(String(ruta.nombre_ruta || '').trim().toUpperCase());
+                        const munName = municipios.find(m => String(m.id) === String(ruta.municipio_id))?.municipio || 'N/A';
+                        const dfObj = distritosFederales.find(d => String(d.id) === String(ruta.df_id));
+                        const dlObj = distritosLocales.find(d => String(d.id) === String(ruta.dl_id));
+                        const casIds = Array.isArray(ruta.casillas_asignada) ? ruta.casillas_asignada : [];
+                        const casNames = casIds.map(cid => {
+                          const found = casillas.find(c => String(c.casilla_id) === String(cid));
+                          return found ? found.casilla : `#${cid}`;
+                        });
+                        return (
+                          <tr key={ruta.id}>
+                            <td><span className="font-mono text-xs text-surface-500">{ruta.id}</span></td>
+                            <td><span className="font-semibold text-surface-900 uppercase">{ruta.nombre_ruta}</span></td>
+                            <td>
+                              <div className="flex flex-col">
+                                <span className="text-xs font-medium text-surface-800 uppercase">
+                                  {rg ? `${rg.nombre} ${rg.apellido_paterno} ${rg.apellido_materno || ''}`.trim() : 'Sin asignar'}
+                                </span>
+                                {rg?.clave_elector && (
+                                  <span className="text-[11px] font-mono text-surface-400">{rg.clave_elector}</span>
+                                )}
+                              </div>
+                            </td>
+                            <td><span className="text-xs font-medium text-surface-700">{munName}</span></td>
+                            <td>
+                              <div className="flex flex-wrap gap-1.5">
+                                <span className="badge-info">DF {dfObj?.df || 'N/A'}</span>
+                                <span className="badge-success">DL {dlObj?.dl || 'N/A'}</span>
+                              </div>
+                            </td>
+                            <td className="max-w-xs">
+                              {casNames.length > 0 ? (
+                                <div className="flex flex-col gap-1">
+                                  <span className="text-[11px] font-semibold text-inst-600">{casNames.length} casilla(s)</span>
+                                  <div className="flex flex-wrap gap-1">
+                                    {casNames.map((cName, idx) => (
+                                      <span
+                                        key={`${ruta.id}-cas-${idx}`}
+                                        className="px-1.5 py-0.5 rounded bg-surface-100 text-surface-700 text-[10px] font-mono uppercase"
+                                      >
+                                        {cName}
+                                      </span>
+                                    ))}
+                                  </div>
+                                </div>
+                              ) : (
+                                <span className="text-xs text-surface-400">Sin casillas</span>
+                              )}
+                            </td>
+                            {isAdmin && (
+                              <td className="text-center">
+                                <div className="flex items-center justify-center gap-1">
+                                  <button onClick={() => handleEditRuta(ruta)} className="btn-icon" title="Editar"><Edit2 className="w-4 h-4" /></button>
+                                  <button onClick={() => handleDeleteRuta(ruta.id)} className="btn-icon hover:!text-danger-600 hover:!bg-danger-50" title="Eliminar"><Trash2 className="w-4 h-4" /></button>
+                                </div>
+                              </td>
+                            )}
+                          </tr>
+                        );
+                      })}
+                      {filteredRutas.length === 0 && (
+                        <tr>
+                          <td colSpan={isAdmin ? 7 : 6} className="text-center py-12 text-sm text-surface-400">
+                            No hay rutas que coincidan con los filtros aplicados.
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
                 </div>
               </div>
+              );
+            })()}
+
+            {(activeTab === 'importar_rc' || activeTab === 'importar_rutas' || activeTab === 'importar_casillas') && isAdmin && (
+              <ImportarEntidad
+                entity={
+                  activeTab === 'importar_rc'
+                    ? 'rc'
+                    : activeTab === 'importar_rutas'
+                      ? 'rutas'
+                      : 'casillas'
+                }
+                catalogs={{
+                  municipios: municipios as any,
+                  distritosFederales: distritosFederales as any,
+                  distritosLocales: distritosLocales as any,
+                  secciones: secciones as any,
+                  casillas: casillas as any,
+                  representantesGenerales: representantesGenerales as any,
+                  representantesCasilla: representantesCasilla as any,
+                  rutas: rutas as any,
+                }}
+                onImportComplete={async () => {
+                  await fetchData({ force: true, silent: true });
+                }}
+                onBack={() =>
+                  handleTabClick(
+                    activeTab === 'importar_rc'
+                      ? 'listado_rc'
+                      : activeTab === 'importar_rutas'
+                        ? 'rutas_list'
+                        : 'casillas_list'
+                  )
+                }
+              />
             )}
 
             {/* ============ USUARIOS MGMT ============ */}
-            {activeTab === 'usuarios_mgmt' && (
+            {activeTab === 'usuarios_mgmt' && isAdmin && (
               <div className="space-y-8 animate-fade-in-up">
                 <div className="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-4">
                   <div>
@@ -2103,7 +2984,7 @@ export default function App() {
                         <th>Correo</th>
                         <th>Municipio</th>
                         <th>Rol</th>
-                        <th className="text-center">Acciones</th>
+                        {isAdmin && <th className="text-center">Acciones</th>}
                       </tr>
                     </thead>
                     <tbody>
@@ -2115,12 +2996,14 @@ export default function App() {
                           <td><span className="text-sm text-surface-600">{u.correo || '—'}</span></td>
                           <td><span className="text-sm text-surface-600">{municipios.find(m => String(m.id) === String(u.municipio))?.municipio || u.municipio || '—'}</span></td>
                           <td><span className={`text-xs font-bold px-2 py-1 rounded ${u.rol === '1' || u.rol === 'ADMIN' ? 'bg-inst-100 text-inst-700' : 'bg-surface-100 text-surface-500'}`}>{u.rol}</span></td>
-                          <td className="text-center">
-                            <div className="flex items-center justify-center gap-1">
-                              <button onClick={() => { handleEditUser(u); handleTabClick('usuarios_mgmt'); }} className="btn-icon" title="Editar"><Edit2 className="w-4 h-4" /></button>
-                              <button onClick={() => handleDeleteUser(u.id)} className={`btn-icon hover:!text-danger-600 hover:!bg-danger-50 ${u.id === currentUser?.id ? 'opacity-20 cursor-not-allowed' : ''}`} disabled={u.id === currentUser?.id} title={u.id === currentUser?.id ? "No puedes eliminarte a ti mismo" : "Eliminar"}><Trash2 className="w-4 h-4" /></button>
-                            </div>
-                          </td>
+                          {isAdmin && (
+                            <td className="text-center">
+                              <div className="flex items-center justify-center gap-1">
+                                <button onClick={() => { handleEditUser(u); handleTabClick('usuarios_mgmt'); }} className="btn-icon" title="Editar"><Edit2 className="w-4 h-4" /></button>
+                                <button onClick={() => handleDeleteUser(u.id)} className={`btn-icon hover:!text-danger-600 hover:!bg-danger-50 ${u.id === currentUser?.id ? 'opacity-20 cursor-not-allowed' : ''}`} disabled={u.id === currentUser?.id} title={u.id === currentUser?.id ? "No puedes eliminarte a ti mismo" : "Eliminar"}><Trash2 className="w-4 h-4" /></button>
+                              </div>
+                            </td>
+                          )}
                         </tr>
                       ))}
                     </tbody>
@@ -2281,11 +3164,13 @@ function Sidebar({
   isOpen: boolean;
   onClose: () => void;
 }) {
-  const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({});
+  const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({ group_generales: true });
 
   const toggleGroup = (groupId: string) => {
     setOpenGroups(prev => ({ ...prev, [groupId]: !prev[groupId] }));
   };
+
+  const isAdmin = currentUser?.rol === 'ADMIN' || String(currentUser?.rol) === '1';
 
   const navigationItems = [
     { id: 'dashboard', label: 'Inicio', Icon: LayoutDashboard },
@@ -2295,8 +3180,9 @@ function Sidebar({
       Icon: Briefcase,
       isGroup: true,
       subItems: [
-        { id: 'generales', label: 'Nuevo RG', Icon: UserCircle },
+        ...(isAdmin ? [{ id: 'generales', label: 'Nuevo RG', Icon: UserCircle }] : []),
         { id: 'listado_rg', label: 'Listado RG', Icon: Users },
+        ...(isAdmin ? [{ id: 'importar_rg', label: 'Importar / Actualizar', Icon: Upload }] : []),
       ]
     },
     { 
@@ -2305,8 +3191,9 @@ function Sidebar({
       Icon: ClipboardList,
       isGroup: true,
       subItems: [
-        { id: 'casilla', label: 'Nuevo RC', Icon: UserCircle },
+        ...(isAdmin ? [{ id: 'casilla', label: 'Nuevo RC', Icon: UserCircle }] : []),
         { id: 'listado_rc', label: 'Listado RC', Icon: Users },
+        ...(isAdmin ? [{ id: 'importar_rc', label: 'Importar / Actualizar', Icon: Upload }] : []),
       ]
     },
     { 
@@ -2315,8 +3202,9 @@ function Sidebar({
       Icon: Route,
       isGroup: true,
       subItems: [
-        { id: 'rutas_form', label: 'Capturar Ruta', Icon: Search },
+        ...(isAdmin ? [{ id: 'rutas_form', label: 'Capturar Ruta', Icon: Search }] : []),
         { id: 'rutas_list', label: 'Listado Rutas', Icon: Route },
+        ...(isAdmin ? [{ id: 'importar_rutas', label: 'Importar / Actualizar', Icon: Upload }] : []),
       ]
     },
     { 
@@ -2325,8 +3213,9 @@ function Sidebar({
       Icon: Vote,
       isGroup: true,
       subItems: [
-        { id: 'casillas_form', label: 'Capturar', Icon: Search },
+        ...(isAdmin ? [{ id: 'casillas_form', label: 'Capturar', Icon: Search }] : []),
         { id: 'casillas_list', label: 'Consultar', Icon: Vote },
+        ...(isAdmin ? [{ id: 'importar_casillas', label: 'Importar / Actualizar', Icon: Upload }] : []),
       ]
     },
 
@@ -2339,16 +3228,20 @@ function Sidebar({
         { id: 'reporte_rutas', label: 'Listados Op.', Icon: FileText },
       ]
     },
-    { 
-      id: 'group_usuarios', 
-      label: 'Usuarios', 
-      Icon: Users,
-      isGroup: true,
-      subItems: [
-        { id: 'usuarios_mgmt', label: 'Gestionar', Icon: Users },
-        { id: 'usuarios_list', label: 'Listado', Icon: Users },
-      ]
-    },
+    ...(isAdmin
+      ? [
+          { 
+            id: 'group_usuarios', 
+            label: 'Usuarios', 
+            Icon: Users,
+            isGroup: true,
+            subItems: [
+              { id: 'usuarios_mgmt', label: 'Gestionar', Icon: Users },
+              { id: 'usuarios_list', label: 'Listado', Icon: Users },
+            ]
+          },
+        ]
+      : []),
   ];
 
   return (

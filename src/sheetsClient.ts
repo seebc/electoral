@@ -41,7 +41,7 @@ function getTokenClient(): Promise<string> {
       reject(new Error('Google Identity Services no disponible. Recarga la página.'));
       return;
     }
-    tokenClient.requestAccessToken({ prompt: 'consent' });
+    tokenClient.requestAccessToken({ prompt: '' });
   });
 
   return pendingAuthPromise;
@@ -73,11 +73,237 @@ async function apiRequest(method: string, urlPath: string, body?: any): Promise<
   return res.json();
 }
 
+function colIndexToLetter(index: number): string {
+  let result = '';
+  let n = index + 1;
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    result = String.fromCharCode(65 + rem) + result;
+    n = Math.floor((n - 1) / 26);
+  }
+  return result;
+}
+
+async function ensureSheetColumns(sheetName: string, neededCols: number): Promise<void> {
+  const meta = await apiRequest(
+    'GET',
+    `?fields=sheets.properties(sheetId,title,gridProperties(columnCount,rowCount))`
+  );
+  const sheet = (meta.sheets || []).find(
+    (s: any) => String(s.properties?.title || '').toUpperCase() === sheetName.toUpperCase()
+  );
+  if (!sheet) return;
+  const currentCols = sheet.properties?.gridProperties?.columnCount || 26;
+  if (neededCols > currentCols) {
+    await apiRequest('POST', ':batchUpdate', {
+      requests: [
+        {
+          appendDimension: {
+            sheetId: sheet.properties.sheetId,
+            dimension: 'COLUMNS',
+            length: neededCols - currentCols,
+          },
+        },
+      ],
+    });
+  }
+}
+
+function normalizeHeaderKey(key: string): string {
+  return String(key || '').replace(/_/g, '').toLowerCase().trim();
+}
+
+export interface BulkUpsertOptions {
+  updateExisting?: boolean;
+  preserveExistingOnEmpty?: boolean;
+  ensureHeaders?: string[];
+  normalizeKey?: (value: any) => string;
+  idField?: string;
+}
+
+export interface BulkUpsertResult {
+  inserted: number;
+  updated: number;
+  unchanged: number;
+  skipped: number;
+  addedHeaders: string[];
+  changedDetails: { key: string; fields: string[] }[];
+  records: any[];
+}
+
+export async function bulkUpsertSheet(
+  tableOrSheetName: string,
+  keyField: string,
+  incomingRecords: Record<string, any>[],
+  options: BulkUpsertOptions = {}
+): Promise<BulkUpsertResult> {
+  const sheetName = SHEET_NAMES[tableOrSheetName] || tableOrSheetName;
+  const {
+    updateExisting = true,
+    preserveExistingOnEmpty = true,
+    ensureHeaders = [],
+    normalizeKey = (v: any) => String(v ?? '').trim().toUpperCase(),
+    idField = 'id',
+  } = options;
+
+  const data = await apiRequest('GET', `values/${sheetName}!A:ZZ?alt=json`);
+  const rawRows: any[][] = data.values ? data.values.map((r: any[]) => [...r]) : [];
+  if (rawRows.length === 0) {
+    throw new Error(`La hoja "${sheetName}" está vacía o no tiene cabeceras.`);
+  }
+
+  const headers: string[] = rawRows[0].map((h: any) => String(h ?? '').trim());
+  const addedHeaders: string[] = [];
+
+  for (const newHeader of ensureHeaders) {
+    const exists = headers.some(h => normalizeHeaderKey(h) === normalizeHeaderKey(newHeader));
+    if (!exists) {
+      headers.push(newHeader);
+      addedHeaders.push(newHeader);
+    }
+  }
+  rawRows[0] = headers;
+
+  const prevRowCount = rawRows.length;
+  const keyColIdx = headers.findIndex(h => normalizeHeaderKey(h) === normalizeHeaderKey(keyField));
+  if (keyColIdx === -1) {
+    throw new Error(`Columna llave "${keyField}" no encontrada en la hoja "${sheetName}".`);
+  }
+  const idColIdx = headers.findIndex(h => normalizeHeaderKey(h) === normalizeHeaderKey(idField));
+
+  const existingByKey = new Map<string, number>();
+  let maxId = 0;
+  for (let i = 1; i < rawRows.length; i++) {
+    if (rawRows[i].length > headers.length) {
+      rawRows[i] = rawRows[i].slice(0, headers.length);
+    } else {
+      while (rawRows[i].length < headers.length) rawRows[i].push('');
+    }
+    const k = normalizeKey(rawRows[i][keyColIdx]);
+    if (k) existingByKey.set(k, i);
+    if (idColIdx !== -1) {
+      const parsed = parseInt(String(rawRows[i][idColIdx]), 10);
+      if (!isNaN(parsed) && parsed > maxId) maxId = parsed;
+    }
+  }
+
+  let inserted = 0;
+  let updated = 0;
+  let unchanged = 0;
+  let skipped = 0;
+  const changedDetails: { key: string; fields: string[] }[] = [];
+
+  const headerNorms = headers.map(h => normalizeHeaderKey(h));
+
+  for (const rawPayload of incomingRecords) {
+    const serialized: Record<string, any> = {};
+    const serializedNormMap = new Map<string, string>();
+    for (const k of Object.keys(rawPayload)) {
+      const val = rawPayload[k];
+      serialized[k] = typeof val === 'object' && val !== null ? JSON.stringify(val) : val;
+      serializedNormMap.set(normalizeHeaderKey(k), k);
+    }
+
+    const keyPayloadName = serializedNormMap.get(normalizeHeaderKey(keyField));
+    const recordKey = keyPayloadName !== undefined ? normalizeKey(serialized[keyPayloadName]) : '';
+    if (!recordKey) {
+      skipped++;
+      continue;
+    }
+
+    const existingRowIdx = existingByKey.get(recordKey);
+
+    if (existingRowIdx !== undefined) {
+      if (!updateExisting) {
+        skipped++;
+        continue;
+      }
+      const row = rawRows[existingRowIdx];
+      const changedFields: string[] = [];
+      headers.forEach((header, colIdx) => {
+        if (colIdx === idColIdx) return;
+        const pKey = serializedNormMap.get(headerNorms[colIdx]);
+        if (pKey === undefined) return;
+        let val = serialized[pKey];
+        const isEmpty = val === null || val === undefined || String(val).trim() === '';
+        if (isEmpty && preserveExistingOnEmpty) return;
+        if (sheetName.toUpperCase() === 'USUARIOS' && header.toLowerCase() === 'rol') {
+          if (val === 'ADMIN') val = '1';
+          else if (val === 'CAPTURISTA') val = '2';
+        }
+        const nextStr = val !== null && val !== undefined ? String(val).trim() : '';
+        const prevStr = row[colIdx] !== null && row[colIdx] !== undefined ? String(row[colIdx]).trim() : '';
+        if (nextStr !== prevStr) {
+          row[colIdx] = val !== null && val !== undefined ? val : '';
+          changedFields.push(header);
+        }
+      });
+      if (changedFields.length > 0) {
+        updated++;
+        changedDetails.push({ key: recordKey, fields: changedFields });
+      } else {
+        unchanged++;
+      }
+    } else {
+      maxId++;
+      const secondaryIdColIdx =
+        sheetName.toUpperCase() === 'CASILLAS'
+          ? headers.findIndex(h => normalizeHeaderKey(h) === 'id')
+          : -1;
+      const newRow = headers.map((header, colIdx) => {
+        if (colIdx === idColIdx || (secondaryIdColIdx !== -1 && colIdx === secondaryIdColIdx)) {
+          const pKey = serializedNormMap.get(headerNorms[colIdx]);
+          const providedId = pKey !== undefined ? serialized[pKey] : null;
+          return providedId !== null && providedId !== undefined && String(providedId).trim() !== ''
+            ? providedId
+            : maxId;
+        }
+        const pKey = serializedNormMap.get(headerNorms[colIdx]);
+        if (pKey === undefined) return '';
+        let val = serialized[pKey];
+        if (sheetName.toUpperCase() === 'USUARIOS' && header.toLowerCase() === 'rol') {
+          if (val === 'ADMIN') val = '1';
+          else if (val === 'CAPTURISTA') val = '2';
+        }
+        return val !== null && val !== undefined ? val : '';
+      });
+      rawRows.push(newRow);
+      existingByKey.set(recordKey, rawRows.length - 1);
+      inserted++;
+    }
+  }
+
+  if (inserted > 0 || updated > 0 || addedHeaders.length > 0) {
+    const endCol = colIndexToLetter(headers.length - 1);
+    await ensureSheetColumns(sheetName, headers.length);
+    await apiRequest(
+      'PUT',
+      `values/${sheetName}!A1:${endCol}${rawRows.length}?valueInputOption=RAW`,
+      { values: rawRows }
+    );
+    if (prevRowCount > rawRows.length) {
+      await apiRequest('POST', `values/${sheetName}!A${rawRows.length + 1}:${endCol}${prevRowCount}:clear`);
+    }
+  }
+
+  clearCache(sheetName);
+
+  const records = rawRows.slice(1).map(row => {
+    const obj: any = {};
+    headers.forEach((header, index) => {
+      obj[header] = row[index] !== undefined ? row[index] : '';
+    });
+    return transformKeysToSnakeCase(obj);
+  });
+
+  return { inserted, updated, unchanged, skipped, addedHeaders, changedDetails, records };
+}
+
 async function fetchSheet(sheetName: string): Promise<any[]> {
   if (cachedData[sheetName]) return cachedData[sheetName];
 
   try {
-    const data = await apiRequest('GET', `values/${sheetName}!A1:Z5000?alt=json`);
+    const data = await apiRequest('GET', `values/${sheetName}!A:ZZ?alt=json`);
     if (!data.values || data.values.length === 0) return [];
     const headers = data.values[0];
     const rows = data.values.slice(1);
@@ -110,7 +336,7 @@ function delay(ms: number) {
 }
 
 async function saveRecordInSheet(sheetName: string, idField: string, idVal: number | null, payload: any): Promise<any> {
-  const data = await apiRequest('GET', `values/${sheetName}!A1:Z5000?alt=json`);
+  const data = await apiRequest('GET', `values/${sheetName}!A:ZZ?alt=json`);
   const rawRows: any[][] = data.values || [];
   if (rawRows.length === 0) {
     throw new Error(`La hoja "${sheetName}" está vacía o no tiene cabeceras.`);
@@ -204,9 +430,13 @@ async function saveRecordInSheet(sheetName: string, idField: string, idVal: numb
     rawRows.push(newRow);
   }
 
-  // Sobrescribir la hoja completa
-  await apiRequest('POST', `values/${sheetName}!A1:Z5000:clear`);
-  await apiRequest('PUT', `values/${sheetName}!A1:Z${rawRows.length + 1}?valueInputOption=RAW`, { values: rawRows });
+  // Sobrescribir la hoja completa (PUT primero para no perder datos si falla)
+  for (let i = 0; i < rawRows.length; i++) {
+    if (rawRows[i].length > headers.length) rawRows[i] = rawRows[i].slice(0, headers.length);
+  }
+  const endCol = colIndexToLetter(Math.max(headers.length - 1, 25));
+  await ensureSheetColumns(sheetName, headers.length);
+  await apiRequest('PUT', `values/${sheetName}!A1:${endCol}${rawRows.length}?valueInputOption=RAW`, { values: rawRows });
 
   clearCache(sheetName);
 
@@ -231,7 +461,7 @@ function createQueryBuilder(tableName: string) {
     // Lógica para actualizar registros
     if (updateData) {
       try {
-        const data = await apiRequest('GET', `values/${sheetName}!A1:Z5000?alt=json`);
+        const data = await apiRequest('GET', `values/${sheetName}!A:ZZ?alt=json`);
         const rawRows = data.values || [];
         if (rawRows.length === 0) {
           return { data: [], error: new Error(`La hoja "${sheetName}" está vacía.`) };
@@ -285,8 +515,12 @@ function createQueryBuilder(tableName: string) {
         }
 
         if (updatedCount > 0) {
-          await apiRequest('POST', `values/${sheetName}!A1:Z5000:clear`);
-          await apiRequest('PUT', `values/${sheetName}!A1:Z${rawRows.length + 1}?valueInputOption=RAW`, { values: rawRows });
+          for (let i = 0; i < rawRows.length; i++) {
+            if (rawRows[i].length > headers.length) rawRows[i] = rawRows[i].slice(0, headers.length);
+          }
+          const endCol = colIndexToLetter(Math.max(headers.length - 1, 25));
+          await ensureSheetColumns(sheetName, headers.length);
+          await apiRequest('PUT', `values/${sheetName}!A1:${endCol}${rawRows.length}?valueInputOption=RAW`, { values: rawRows });
           console.log(`[Update Builder] ${sheetName}: ${updatedCount} fila(s) actualizada(s)`);
         }
         clearCache(sheetName);
@@ -320,11 +554,12 @@ function createQueryBuilder(tableName: string) {
       const count = rows.length - transformedRows.length;
       if (count > 0) {
         try {
-          await apiRequest('POST', `values/${sheetName}!A1:Z5000:clear`);
           const headers = rows.length > 0 ? Object.keys(rows[0]) : [];
+          const endCol = colIndexToLetter(Math.max(headers.length - 1, 25));
+          await apiRequest('POST', `values/${sheetName}!A:${endCol}:clear`);
           if (headers.length > 0) {
             const values = [headers, ...transformedRows.map(r => headers.map(h => r[h] ?? ''))];
-            await apiRequest('PUT', `values/${sheetName}!A1:Z${values.length + 1}?valueInputOption=RAW`, { values });
+            await apiRequest('PUT', `values/${sheetName}!A1:${endCol}${values.length}?valueInputOption=RAW`, { values });
           }
           console.log(`[Delete] ${sheetName}: ${count} fila(s) eliminada(s)`);
         } catch (e: any) {
@@ -364,6 +599,8 @@ const SHEET_NAMES: Record<string, string> = {
 
 export const sheetsClient = {
   from: (table: string) => createQueryBuilder(table),
+
+  bulkUpsert: bulkUpsertSheet,
 
   get connected(): boolean { return !!oauthToken; },
 
@@ -429,9 +666,15 @@ export const sheetsClient = {
       );
 
       if (isMatch) {
+        const normalizedRol =
+          String(user.rol) === '1' || String(user.rol).toUpperCase() === 'ADMIN'
+            ? 'ADMIN'
+            : String(user.rol) === '2' || String(user.rol).toUpperCase() === 'CAPTURISTA'
+              ? 'CAPTURISTA'
+              : (user.rol || 'CAPTURISTA');
         return {
           data: { id: user.id, usuario: user.usuario, nombre_completo: user.nombre_completo || user.usuario,
-            rol: user.rol || 'CAPTURISTA', user_id: user.user_id, municipio: user.municipio },
+            rol: normalizedRol, user_id: user.user_id, municipio: user.municipio },
           error: null
         };
       }

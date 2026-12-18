@@ -200,6 +200,14 @@ export interface Database {
           telefono: string | null
           tipo_propaganda: Database["public"]["Enums"]["tipo_propaganda"] | null
           capturista_id: number | null
+          curp?: string | null
+          fecha_captura?: string | null
+          banco?: string | null
+          clabe?: string | null
+          capturado_por?: string | null
+          municipio_id?: number | string | null
+          dl_ids?: string | null
+          ruta?: string | null
         }
         Insert: {
           apellido_materno?: string | null

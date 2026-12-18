@@ -34,19 +34,32 @@ export interface RepresentanteGeneral {
   apellido_paterno: string;
   apellido_materno?: string;
   clave_elector: string;
+  curp?: string;
   numero_credencial?: string;
   cic?: string;
   telefono?: string;
   correo_electronico?: string;
   seccion_id: number;
-  municipio_id: number;
+  municipio_id: number | string;
   df_id: number;
   dl_id: number;
+  dl_ids?: string;
+  ruta?: string;
   calle?: string;
   num_ext?: string;
   num_int?: string;
   colonia?: string;
   cp?: string;
+  codigo_postal?: string;
+  credencial_vigente?: boolean | string;
+  es_militante?: boolean | string;
+  autoriza_propaganda?: boolean | string;
+  tipo_propaganda?: string;
+  firma_capturada?: boolean | string;
+  fecha_captura?: string;
+  banco?: string;
+  clabe?: string;
+  capturado_por?: string;
   capturista_id?: number;
 }
 
