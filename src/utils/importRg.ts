@@ -30,6 +30,7 @@ export type ImportFieldKey =
   | 'curp'
   | 'numero_credencial'
   | 'cic'
+  | 'seccion_id'
   | 'calle'
   | 'num_ext'
   | 'num_int'
@@ -182,6 +183,8 @@ const HEADER_ALIASES: Record<string, ImportFieldKey> = {
   numerocredencial: 'numero_credencial',
   nocredencial: 'numero_credencial',
   cic: 'cic',
+  seccion: 'seccion_id',
+  seccionid: 'seccion_id',
   calle: 'calle',
   numext: 'num_ext',
   numeroexterior: 'num_ext',
@@ -373,6 +376,7 @@ export function analyzeRgMatrix(
     const clabe = getVal(rawRow, 'clabe').replace(/\D/g, '');
     const numero_credencial = getVal(rawRow, 'numero_credencial').toUpperCase();
     const cic = getVal(rawRow, 'cic').toUpperCase();
+    const seccionRaw = getVal(rawRow, 'seccion_id');
     const calle = getVal(rawRow, 'calle').toUpperCase();
     const num_ext = getVal(rawRow, 'num_ext').toUpperCase();
     const num_int = getVal(rawRow, 'num_int').toUpperCase();
@@ -513,6 +517,10 @@ export function analyzeRgMatrix(
     }
     if (casillas_faltantes.length > 0) {
       warnings.push(`${casillas_faltantes.length} casilla(s) no existen en el catálogo CASILLAS.`);
+    }
+    if (!firstSeccion && seccionRaw) {
+      const secFromCol = parseInt(seccionRaw, 10);
+      if (!isNaN(secFromCol) && secFromCol > 0) firstSeccion = secFromCol;
     }
     if (!firstSeccion && casillas_raw.length > 0) {
       const secCandidate = parseInt(casillas_raw[0].split(' ')[0], 10);

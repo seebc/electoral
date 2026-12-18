@@ -260,6 +260,19 @@ export const ImportarGenerales: React.FC<ImportarGeneralesProps> = ({
       toast.success(
         `Listo: ${rgInserted} nuevos, ${rgUpdated} actualizados, ${rgUnchanged} sin cambios`
       );
+      setAnalysis(prev => {
+        if (!prev) return prev;
+        const nextRows = prev.rows.map(r =>
+          r.status === 'error'
+            ? r
+            : { ...r, status: 'sin_cambios' as const, changedFields: [], rutaStatus: r.ruta ? ('sin_cambios' as const) : ('ninguna' as const), rutaChangedFields: [] }
+        );
+        return {
+          ...prev,
+          rows: nextRows,
+          summary: { ...prev.summary, nuevos: 0, actualizar: 0, sinCambios: nextRows.filter(r => r.status === 'sin_cambios').length },
+        };
+      });
       await onImportComplete();
     } catch (err: any) {
       toast.error('Error durante la importación: ' + (err?.message || ''));
