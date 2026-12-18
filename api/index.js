@@ -16,8 +16,8 @@ app.use(cors({
 }));
 app.use(express.json({ limit: '10mb' }));
 
-const SPREADSHEET_ID = process.env.SPREADSHEET_ID;
-const GOOGLE_API_KEY = process.env.GOOGLE_API_KEY;
+const SPREADSHEET_ID = process.env.SPREADSHEET_ID || process.env.VITE_SPREADSHEET_ID;
+const GOOGLE_API_KEY = process.env.GOOGLE_API_KEY || process.env.VITE_GOOGLE_SHEETS_API_KEY;
 const JWT_SECRET = process.env.JWT_SECRET || 'super_secret_fallback_key_change_me';
 
 const apiLimiter = rateLimit({
@@ -42,8 +42,12 @@ app.post('/api/auth/login', loginLimiter, async (req, res) => {
     const { email, password } = req.body;
     const username = email.split('@')[0].toLowerCase();
 
+    if (!SPREADSHEET_ID || !GOOGLE_API_KEY) {
+      return res.status(500).json({ error: 'Falta configurar SPREADSHEET_ID o GOOGLE_API_KEY en el servidor.' });
+    }
+
     // Obtener usuarios desde Google Sheets
-    const url = `https://sheets.googleapis.com/v4/spreadsheets/${SPREADSHEET_ID}/values/USUARIOS!A1:Z1000?alt=json&key=${GOOGLE_API_KEY}`;
+    const url = `https://sheets.googleapis.com/v4/spreadsheets/${SPREADSHEET_ID}/values/USUARIOS!A:ZZ?alt=json&key=${GOOGLE_API_KEY}`;
     const response = await axios.get(url);
     
     if (!response.data || !response.data.values || response.data.values.length < 2) {
@@ -77,9 +81,16 @@ app.post('/api/auth/login', loginLimiter, async (req, res) => {
       return res.status(401).json({ error: 'Credenciales no válidas.' });
     }
 
+    const normalizedRol =
+      String(user.rol) === '1' || String(user.rol).toUpperCase() === 'ADMIN'
+        ? 'ADMIN'
+        : String(user.rol) === '2' || String(user.rol).toUpperCase() === 'CAPTURISTA'
+          ? 'CAPTURISTA'
+          : (user.rol || 'CAPTURISTA');
+
     // Generar JWT Token
     const token = jwt.sign(
-      { id: user.id || user.user_id, usuario: user.usuario, rol: user.rol, municipio: user.municipio },
+      { id: user.id || user.user_id, usuario: user.usuario, rol: normalizedRol, rawRol: user.rol, municipio: user.municipio },
       JWT_SECRET,
       { expiresIn: '8h' }
     );
@@ -89,7 +100,7 @@ app.post('/api/auth/login', loginLimiter, async (req, res) => {
       user: {
         id: user.id || user.user_id,
         usuario: user.usuario,
-        rol: user.rol,
+        rol: normalizedRol,
         municipio: user.municipio,
         nombre_completo: user.nombre_completo
       }
@@ -125,9 +136,10 @@ app.use('/api/sheets', apiLimiter, verifyToken);
 app.use('/api/sheets', async (req, res) => {
   const urlPath = req.path.replace(/^\//, '');
   
-  // Seguridad: Bloquear acceso a la tabla USUARIOS si no es administrador (rol == 1)
+  // Seguridad: Bloquear acceso a la tabla USUARIOS si no es administrador (rol == 1 o ADMIN)
   if (urlPath.toUpperCase().includes('USUARIOS')) {
-    if (String(req.user.rol) !== '1') {
+    const rolStr = String(req.user?.rawRol ?? req.user?.rol ?? '').toUpperCase();
+    if (rolStr !== '1' && rolStr !== 'ADMIN') {
       return res.status(403).json({ error: 'Acceso denegado a datos de usuarios. Requiere privilegios de Administrador.' });
     }
   }
@@ -135,8 +147,9 @@ app.use('/api/sheets', async (req, res) => {
   const method = req.method;
   const isWrite = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method);
   
-  // Reconstruir la query string original
-  const queryPart = req.originalUrl.substring(req.originalUrl.indexOf(urlPath) + urlPath.length);
+  // Reconstruir la query string original de forma segura
+  const qIdx = req.originalUrl.indexOf('?');
+  const queryPart = qIdx !== -1 ? req.originalUrl.substring(qIdx) : '';
   const separator = queryPart.includes('?') ? '&' : '?';
   const finalUrl = `https://sheets.googleapis.com/v4/spreadsheets/${SPREADSHEET_ID}/${urlPath}${queryPart}${isWrite ? '' : `${separator}key=${GOOGLE_API_KEY}`}`;
 

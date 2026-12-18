@@ -651,22 +651,61 @@ export const sheetsClient = {
           body: JSON.stringify(credentials)
         });
         
-        const data = await res.json();
-        if (!res.ok) {
+        if (res.ok) {
+          const data = await res.json();
+          localStorage.setItem('seebc_token', data.token);
+          const normalizedRol =
+            String(data.user.rol) === '1' || String(data.user.rol).toUpperCase() === 'ADMIN'
+              ? 'ADMIN'
+              : String(data.user.rol) === '2' || String(data.user.rol).toUpperCase() === 'CAPTURISTA'
+                ? 'CAPTURISTA'
+                : (data.user.rol || 'CAPTURISTA');
+          const normalizedUser = { ...data.user, rol: normalizedRol };
+          return {
+            data: {
+              user: { id: normalizedUser.id, email: normalizedUser.usuario, user_metadata: { usuario: normalizedUser.usuario, rol: normalizedRol }, ...normalizedUser },
+              session: { access_token: data.token, refresh_token: '', expires_at: 0, expires_in: 0, token_type: 'bearer' }
+            },
+            error: null
+          };
+        }
+
+        if (res.status === 401 || res.status === 403) {
+          const data = await res.json().catch(() => ({}));
           return { data: { user: null, session: null }, error: { message: data.error || 'Credenciales no válidas.' } as any };
         }
-        
-        // Guardar el JWT Token
-        localStorage.setItem('seebc_token', data.token);
-        
+      } catch {
+        // Si /api/auth/login no está disponible localmente, usar fallback contra USUARIOS en Google Sheets
+      }
+
+      try {
+        const { data: usuarios } = await sheetsClient.from('usuarios').select();
+        const username = credentials.email.split('@')[0].toLowerCase();
+        const user = (usuarios as any[])?.find(
+          (u: any) => String(u.usuario).toLowerCase() === username
+        );
+        const isMatch = user && user.contrasena && (
+          user.contrasena.startsWith('$2')
+            ? bcrypt.compareSync(credentials.password, user.contrasena)
+            : user.contrasena === credentials.password
+        );
+        if (!isMatch) {
+          return { data: { user: null, session: null }, error: { message: 'Credenciales no válidas.' } as any };
+        }
+        const normalizedRol =
+          String(user.rol) === '1' || String(user.rol).toUpperCase() === 'ADMIN'
+            ? 'ADMIN'
+            : String(user.rol) === '2' || String(user.rol).toUpperCase() === 'CAPTURISTA'
+              ? 'CAPTURISTA'
+              : (user.rol || 'CAPTURISTA');
         return {
           data: {
-            user: { id: data.user.id, email: data.user.usuario, user_metadata: { usuario: data.user.usuario, rol: data.user.rol }, ...data.user },
-            session: { access_token: data.token, refresh_token: '', expires_at: 0, expires_in: 0, token_type: 'bearer' }
+            user: { id: user.user_id || user.id, email: username, user_metadata: { usuario: user.usuario, rol: normalizedRol }, ...user, rol: normalizedRol },
+            session: { access_token: user.user_id || user.id, refresh_token: '', expires_at: 0, expires_in: 0, token_type: 'bearer' }
           },
           error: null
         };
-      } catch (e) {
+      } catch {
         return { data: { user: null, session: null }, error: { message: 'Error al conectar con el servidor de autenticación.' } as any };
       }
     },
