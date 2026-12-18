@@ -806,7 +806,7 @@ export default function App() {
         }} 
       />
 
-      <div className="min-h-screen bg-surface-50 flex">
+      <div className="h-screen overflow-hidden bg-surface-50 flex">
 
       {/* Mobile Sidebar Overlay */}
       {sidebarOpen && (
@@ -826,9 +826,9 @@ export default function App() {
         onClose={() => setSidebarOpen(false)}
       />
 
-      <div className="flex-1 flex flex-col h-screen overflow-hidden">
+      <div className="flex-1 min-w-0 flex flex-col h-screen overflow-hidden">
       {/* Top Bar */}
-      <header className="h-16 bg-white border-b border-surface-200 flex items-center justify-between px-4 lg:px-8 z-10 no-print flex-shrink-0">
+      <header className="h-16 bg-white border-b border-surface-200 flex items-center justify-between px-4 lg:px-8 sticky top-0 z-30 no-print flex-shrink-0">
         <div className="flex items-center gap-3">
           {/* Mobile menu button */}
           <button
@@ -893,7 +893,7 @@ export default function App() {
       </header>
 
       {/* Main Content Area */}
-      <main className="flex-1 overflow-y-auto p-4 lg:p-8 relative">
+      <main className="flex-1 overflow-y-auto overflow-x-hidden p-4 lg:p-8 relative">
         {isLoading ? (
           activeTab === 'dashboard' ? <SkeletonDashboard /> : <SkeletonTable />
         ) : (
@@ -3250,7 +3250,7 @@ function Sidebar({
   return (
     <aside className={`
       w-64 bg-white border-r border-surface-200 flex flex-col h-screen flex-shrink-0 no-print
-      fixed lg:sticky top-0 z-50 transition-transform duration-300
+      fixed lg:static top-0 bottom-0 left-0 z-50 transition-transform duration-300
       ${isOpen ? 'translate-x-0' : '-translate-x-full lg:translate-x-0'}
     `}>
       {/* Logo Area */}
