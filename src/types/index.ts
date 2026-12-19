@@ -69,9 +69,21 @@ export interface RepresentanteCasilla {
   apellido_paterno: string;
   apellido_materno?: string;
   clave_elector: string;
+  curp?: string;
   telefono?: string;
+  correo_electronico?: string;
   casilla_id: number;
+  seccion_id?: number | string;
+  municipio_id?: number | string;
+  df_id?: number | string;
+  dl_id?: number | string;
+  ruta?: string;
+  numero_ruta?: string;
   tipo_nombramiento: string;
+  fecha_captura?: string;
+  banco?: string;
+  clabe?: string;
+  capturado_por?: string;
   capturista_id?: number;
 }
 

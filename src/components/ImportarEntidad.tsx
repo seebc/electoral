@@ -53,7 +53,7 @@ const ENTITY_META: Record<
     sheet: 'rc',
     keyField: 'clave_elector',
     idField: 'id',
-    hint: 'Columnas esperadas: CLAVE, NOMBRE, PATERNO, MATERNO, MUNICIPIO, CASILLA, TIPO, CELULAR, CORREO.',
+    hint: 'Columnas esperadas: CARGO (RCP1/RCP2/RCS1), CLAVE, NOMBRE, PATERNO, MATERNO, CELULAR, SECCIÓN, CASILLA, DISTRITO FEDERAL, DISTRITO LOCAL, MUNICIPIO, RUTA, NÚMERO DE RUTA, CAPTURISTA, FECHA CAPTURA, BANCO, CLABE, CURP.',
   },
   casillas: {
     title: 'Importar / Actualizar Catálogo de Casillas',
@@ -146,6 +146,19 @@ export const ImportarEntidad: React.FC<ImportarEntidadProps> = ({
           updateExisting,
           preserveExistingOnEmpty,
           idField: meta.idField,
+          ...(entity === 'rc'
+            ? {
+                ensureHeaders: [
+                  'curp',
+                  'municipio_id',
+                  'ruta',
+                  'numero_ruta',
+                  'fecha_captura',
+                  'banco',
+                  'clabe',
+                ],
+              }
+            : {}),
         }
       );
 
@@ -157,6 +170,22 @@ export const ImportarEntidad: React.FC<ImportarEntidadProps> = ({
       toast.success(
         `Listo: ${res.inserted} nuevos, ${res.updated} actualizados, ${willUnchanged + res.unchanged} sin cambios`
       );
+      setAnalysis(prev => {
+        if (!prev) return prev;
+        const nextRows = prev.rows.map(r =>
+          r.status === 'error' ? r : { ...r, status: 'sin_cambios' as const, changedFields: [] }
+        );
+        return {
+          ...prev,
+          rows: nextRows,
+          summary: {
+            ...prev.summary,
+            nuevos: 0,
+            actualizar: 0,
+            sinCambios: nextRows.filter(r => r.status === 'sin_cambios').length,
+          },
+        };
+      });
       await onImportComplete();
     } catch (err: any) {
       toast.error('Error durante la importación: ' + (err?.message || ''));

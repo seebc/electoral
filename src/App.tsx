@@ -126,7 +126,8 @@ interface RGFormData {
 
 interface RCFormData extends RGFormData {
   casilla_id: string;
-  tipo_nombramiento: 'Propietario' | 'Propietario 1' | 'Suplente' | 'Suplente 1';
+  tipo_nombramiento: 'Propietario' | 'Propietario 1' | 'Propietario 2' | 'Suplente' | 'Suplente 1' | 'Suplente 2';
+  numero_ruta?: string;
 }
 
 // --- Componente de Error para el Dashboard ---
@@ -181,6 +182,9 @@ export default function App() {
   const [rgMunicipioFilter, setRgMunicipioFilter] = useState('');
   const [rgDfFilter, setRgDfFilter] = useState('');
   const [rgDlFilter, setRgDlFilter] = useState('');
+  const [rcMunicipioFilter, setRcMunicipioFilter] = useState('');
+  const [rcDfFilter, setRcDfFilter] = useState('');
+  const [rcDlFilter, setRcDlFilter] = useState('');
   const [casillasMunicipioFilter, setCasillasMunicipioFilter] = useState('');
   const [casillasDfFilter, setCasillasDfFilter] = useState('');
   const [casillasDlFilter, setCasillasDlFilter] = useState('');
@@ -213,7 +217,8 @@ export default function App() {
     municipio_id: '', df_id: '', dl_id: '', seccion_id: '', casilla_id: '',
     tipo_nombramiento: 'Propietario', credencial_vigente: true, es_militante: false,
     calle: '', num_ext: '', num_int: '', colonia: '', codigo_postal: '', telefono: '', correo_electronico: '',
-    autoriza_propaganda: false, tipo_propaganda: 'Ninguno', firma_capturada: false
+    autoriza_propaganda: false, tipo_propaganda: 'Ninguno', firma_capturada: false,
+    curp: '', fecha_captura: '', banco: '', clabe: '', capturado_por: '', ruta: '', numero_ruta: ''
   });
 
   const [rutaForm, setRutaForm] = useState({
@@ -439,7 +444,8 @@ export default function App() {
         municipio_id: '', df_id: '', dl_id: '', seccion_id: '', casilla_id: '',
         tipo_nombramiento: 'Propietario' as any, credencial_vigente: true, es_militante: false,
         calle: '', num_ext: '', num_int: '', colonia: '', codigo_postal: '', telefono: '', correo_electronico: '',
-        autoriza_propaganda: false, tipo_propaganda: 'Ninguno' as any, firma_capturada: false
+        autoriza_propaganda: false, tipo_propaganda: 'Ninguno' as any, firma_capturada: false,
+        curp: '', fecha_captura: '', banco: '', clabe: '', capturado_por: '', ruta: '', numero_ruta: ''
       });
     } else if (itemId === 'rutas_form') {
       if (!editingRutaId) {
@@ -545,17 +551,23 @@ export default function App() {
   // --- Handlers RC ---
   const handleEditRc = (rc: any) => {
     if (!isAdmin) { toast.error('Solo un administrador puede editar registros'); return; }
+    const cas = casillas.find(c => String(c.casilla_id) === String(rc.casilla_id));
     setEditingRcId(rc.id);
     setRcForm({
       nombre: rc.nombre, apellido_paterno: rc.apellido_paterno, apellido_materno: rc.apellido_materno || '',
       clave_elector: rc.clave_elector, numero_credencial: rc.numero_credencial || '', cic: rc.cic || '',
-      municipio_id: String(rc.municipio_id || ''),
+      municipio_id: String(rc.municipio_id || cas?.municipio || ''),
       df_id: String(rc.df_id || ''), dl_id: String(rc.dl_id || ''), seccion_id: String(rc.seccion_id || ''),
       casilla_id: String(rc.casilla_id || ''), tipo_nombramiento: rc.tipo_nombramiento || 'Propietario',
-      credencial_vigente: rc.credencial_vigente, es_militante: rc.es_militante,
+      credencial_vigente: rc.credencial_vigente === true || String(rc.credencial_vigente).toUpperCase() === 'TRUE',
+      es_militante: rc.es_militante === true || String(rc.es_militante).toUpperCase() === 'TRUE',
       calle: rc.calle || '', num_ext: rc.num_ext || '', num_int: rc.num_int || '', colonia: rc.colonia || '',
       codigo_postal: rc.codigo_postal || '', telefono: rc.telefono || '', correo_electronico: rc.correo_electronico || '',
-      autoriza_propaganda: rc.autoriza_propaganda, tipo_propaganda: rc.tipo_propaganda || 'Ninguno', firma_capturada: rc.firma_capturada || false
+      autoriza_propaganda: rc.autoriza_propaganda === true || String(rc.autoriza_propaganda).toUpperCase() === 'TRUE',
+      tipo_propaganda: rc.tipo_propaganda || 'Ninguno',
+      firma_capturada: rc.firma_capturada === true || String(rc.firma_capturada).toUpperCase() === 'TRUE',
+      curp: rc.curp || '', fecha_captura: rc.fecha_captura || '', banco: rc.banco || '', clabe: rc.clabe || '',
+      capturado_por: rc.capturado_por || '', ruta: rc.ruta || '', numero_ruta: rc.numero_ruta || ''
     });
     setActiveTab('casilla');
   };
@@ -581,11 +593,14 @@ export default function App() {
       return;
     }
     try {
-      const { municipio_id, ...payload } = rcForm;
       const dataToSave = {
-        ...payload, casilla_id: parseInt(payload.casilla_id) || null,
-        df_id: parseInt(payload.df_id), dl_id: parseInt(payload.dl_id),
-        seccion_id: parseInt(payload.seccion_id) || 0, capturista_id: 1
+        ...rcForm,
+        casilla_id: parseInt(rcForm.casilla_id) || null,
+        df_id: parseInt(rcForm.df_id),
+        dl_id: parseInt(rcForm.dl_id),
+        seccion_id: parseInt(rcForm.seccion_id) || 0,
+        municipio_id: rcForm.municipio_id || '',
+        capturista_id: 1
       };
       if (editingRcId) {
         await sheetsClient.rpc('save_rc_secure', { p_id: editingRcId, p_payload: dataToSave });
@@ -594,7 +609,7 @@ export default function App() {
         await sheetsClient.rpc('save_rc_secure', { p_id: null, p_payload: dataToSave });
         toast.success('RC registrado');
       }
-      setEditingRcId(null); setActiveTab('listado_rc'); fetchData();
+      setEditingRcId(null); setActiveTab('listado_rc'); fetchData({ force: true, silent: true });
     } catch (error: any) {
       toast.error('Error: ' + (error?.message || ''));
     }
@@ -1810,15 +1825,25 @@ export default function App() {
                         <input type="tel" className="input-field uppercase" value={rcForm.telefono} onChange={e => setRcForm({...rcForm, telefono: e.target.value.toUpperCase()})} />
                       </div>
                     </div>
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                       <div>
-                        <label className="input-label">Tipo Registro</label>
+                        <label className="input-label">Tipo Registro / Cargo</label>
                         <select className="select-field" value={rcForm.tipo_nombramiento} onChange={e => setRcForm({...rcForm, tipo_nombramiento: e.target.value as any})}>
                           <option value="Propietario">Propietario</option>
-                          <option value="Propietario 1">Propietario 1</option>
+                          <option value="Propietario 1">Propietario 1 (RCP1)</option>
+                          <option value="Propietario 2">Propietario 2 (RCP2)</option>
                           <option value="Suplente">Suplente</option>
-                          <option value="Suplente 1">Suplente 1</option>
+                          <option value="Suplente 1">Suplente 1 (RCS1)</option>
+                          <option value="Suplente 2">Suplente 2 (RCS2)</option>
                         </select>
+                      </div>
+                      <div>
+                        <label className="input-label">CURP</label>
+                        <input type="text" maxLength={18} className="input-field font-mono uppercase" value={rcForm.curp || ''} onChange={e => setRcForm({...rcForm, curp: e.target.value.toUpperCase()})} placeholder="18 caracteres" />
+                      </div>
+                      <div>
+                        <label className="input-label">Ruta</label>
+                        <input type="text" className="input-field uppercase" value={rcForm.ruta || ''} onChange={e => setRcForm({...rcForm, ruta: e.target.value.toUpperCase()})} placeholder="Ej. ENS-03-15-CENTRO-33" />
                       </div>
                     </div>
 
@@ -1935,6 +1960,29 @@ export default function App() {
                       </div>
                     </div>
 
+                    <div className="grid grid-cols-1 md:grid-cols-5 gap-4">
+                      <div>
+                        <label className="input-label">Núm. de Ruta</label>
+                        <input type="text" className="input-field font-mono uppercase" value={rcForm.numero_ruta || ''} onChange={e => setRcForm({...rcForm, numero_ruta: e.target.value.toUpperCase()})} placeholder="Ej. 33" />
+                      </div>
+                      <div>
+                        <label className="input-label">Banco</label>
+                        <input type="text" className="input-field uppercase" value={rcForm.banco || ''} onChange={e => setRcForm({...rcForm, banco: e.target.value.toUpperCase()})} />
+                      </div>
+                      <div>
+                        <label className="input-label">CLABE Interbancaria</label>
+                        <input type="text" maxLength={18} className="input-field font-mono" value={rcForm.clabe || ''} onChange={e => setRcForm({...rcForm, clabe: e.target.value.replace(/\D/g, '')})} placeholder="18 dígitos" />
+                      </div>
+                      <div>
+                        <label className="input-label">Capturado Por</label>
+                        <input type="text" className="input-field uppercase" value={rcForm.capturado_por || ''} onChange={e => setRcForm({...rcForm, capturado_por: e.target.value.toUpperCase()})} />
+                      </div>
+                      <div>
+                        <label className="input-label">Fecha de Captura</label>
+                        <input type="text" className="input-field font-mono" value={rcForm.fecha_captura || ''} onChange={e => setRcForm({...rcForm, fecha_captura: e.target.value})} placeholder="DD/MM/YYYY" />
+                      </div>
+                    </div>
+
                     <div className="flex justify-end gap-3 pt-4 border-t border-surface-100">
                       <button type="button" onClick={() => handleTabClick('listado_rc')} className="btn-ghost">Cancelar</button>
                       <button type="submit" className="btn-primary">
@@ -1948,12 +1996,29 @@ export default function App() {
 
             {/* ============ LISTADO RC ============ */}
             {activeTab === 'listado_rc' && (() => {
-              const filteredRcs = representantesCasilla.filter(rc =>
-                String(rc.nombre || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
-                String(rc.apellido_paterno || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
-                String(rc.clave_elector || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
-                (rc.telefono && String(rc.telefono).includes(searchTerm))
-              );
+              const hasActiveRcFilter = !!(searchTerm.trim() || rcMunicipioFilter || rcDfFilter || rcDlFilter);
+              const filteredRcs = representantesCasilla
+                .filter(rc => {
+                  const cas = casillas.find(c => String(c.casilla_id) === String(rc.casilla_id));
+                  const munId = String((rc as any).municipio_id || cas?.municipio || '');
+                  if (rcMunicipioFilter && munId !== rcMunicipioFilter) return false;
+                  if (rcDfFilter && String(rc.df_id || '') !== rcDfFilter) return false;
+                  if (rcDlFilter && String(rc.dl_id || '') !== rcDlFilter) return false;
+                  const q = searchTerm.trim().toLowerCase();
+                  if (!q) return true;
+                  const fullName = `${rc.nombre || ''} ${rc.apellido_paterno || ''} ${rc.apellido_materno || ''}`.toLowerCase();
+                  const munName = String(municipios.find(m => String(m.id) === munId)?.municipio || '').toLowerCase();
+                  return (
+                    fullName.includes(q) ||
+                    String(rc.clave_elector || '').toLowerCase().includes(q) ||
+                    String((rc as any).curp || '').toLowerCase().includes(q) ||
+                    String(rc.telefono || '').includes(q) ||
+                    String(cas?.casilla || '').toLowerCase().includes(q) ||
+                    String((rc as any).ruta || '').toLowerCase().includes(q) ||
+                    munName.includes(q)
+                  );
+                })
+                .sort((a, b) => String(a.nombre || '').localeCompare(String(b.nombre || '')));
 
               const handleExportRcCsv = () => {
                 if (filteredRcs.length === 0) {
@@ -1961,30 +2026,63 @@ export default function App() {
                   return;
                 }
                 const headers = [
-                  'ID', 'Nombre', 'Apellido Paterno', 'Apellido Materno', 'Clave de Elector',
-                  'Teléfono', 'Correo Electrónico', 'Casilla', 'Tipo Nombramiento', 'RG Responsable'
+                  'ID', 'Cargo', 'Clave de Elector', 'Nombre', 'Apellido Paterno', 'Apellido Materno',
+                  'Celular', 'Sección', 'Casilla', 'DF', 'DL', 'Municipio', 'Ruta', 'Número de Ruta',
+                  'Capturista', 'Fecha Captura', 'Banco', 'CLABE', 'CURP', 'RG Responsable'
                 ];
                 const rows = filteredRcs.map(rc => {
                   const cas = casillas.find(c => String(c.casilla_id) === String(rc.casilla_id));
-                  const ruta = rutas.find(r =>
-                    Array.isArray(r.casillas_asignada) &&
-                    r.casillas_asignada.map(String).includes(String(rc.casilla_id))
-                  );
-                  const rg = ruta ? representantesGenerales.find(r => String(r.id) === String(ruta.representante_general_id)) : null;
+                  const munId = String((rc as any).municipio_id || cas?.municipio || '');
+                  const munName = municipios.find(m => String(m.id) === munId)?.municipio || '';
+                  const dfObj = distritosFederales.find(d => String(d.id) === String(rc.df_id));
+                  const dlObj = distritosLocales.find(d => String(d.id) === String(rc.dl_id));
+                  const rutaObj =
+                    rutas.find(r =>
+                      Array.isArray(r.casillas_asignada) &&
+                      r.casillas_asignada.map(String).includes(String(rc.casilla_id))
+                    ) ||
+                    rutas.find(r => String(r.nombre_ruta || '').trim().toUpperCase() === String((rc as any).ruta || '').trim().toUpperCase());
+                  const rg = rutaObj ? representantesGenerales.find(r => String(r.id) === String(rutaObj.representante_general_id)) : null;
+                  const casTipo = cas?.casilla ? String(cas.casilla).split(' ').slice(1).join(' ') || cas.casilla : '';
+                  const seccionStr = rc.seccion_id ? String(rc.seccion_id) : cas?.casilla ? String(cas.casilla).split(' ')[0] : '';
                   return [
                     rc.id,
+                    rc.tipo_nombramiento || '',
+                    rc.clave_elector || '',
                     rc.nombre || '',
                     rc.apellido_paterno || '',
                     rc.apellido_materno || '',
-                    rc.clave_elector || '',
                     rc.telefono || '',
-                    rc.correo_electronico || '',
-                    cas?.casilla || '',
-                    rc.tipo_nombramiento || '',
+                    seccionStr,
+                    casTipo || cas?.casilla || '',
+                    dfObj?.df ?? '',
+                    dlObj?.dl ?? '',
+                    munName,
+                    (rc as any).ruta || rutaObj?.nombre_ruta || '',
+                    (rc as any).numero_ruta || '',
+                    (rc as any).capturado_por || '',
+                    (rc as any).fecha_captura || '',
+                    (rc as any).banco || '',
+                    (rc as any).clabe || '',
+                    (rc as any).curp || '',
                     rg ? `${rg.nombre} ${rg.apellido_paterno}` : 'Sin asignar',
                   ];
                 });
-                const filename = buildExportFilename('rep_casillas', { search: searchTerm });
+                const munFilterName = rcMunicipioFilter
+                  ? municipios.find(m => String(m.id) === rcMunicipioFilter)?.municipio || rcMunicipioFilter
+                  : '';
+                const dfFilterNum = rcDfFilter
+                  ? String(distritosFederales.find(d => String(d.id) === rcDfFilter)?.df ?? rcDfFilter)
+                  : '';
+                const dlFilterNum = rcDlFilter
+                  ? String(distritosLocales.find(d => String(d.id) === rcDlFilter)?.dl ?? rcDlFilter)
+                  : '';
+                const filename = buildExportFilename('rep_casillas', {
+                  municipio: munFilterName,
+                  df: dfFilterNum,
+                  dl: dlFilterNum,
+                  search: searchTerm,
+                });
                 downloadCsvFile(filename, headers, rows);
                 toast.success(`Exportados ${filteredRcs.length} representantes de casilla a CSV`);
               };
@@ -1997,7 +2095,11 @@ export default function App() {
                     <p className="text-surface-500 text-sm mt-1">Seguimiento de la estructura en niveles de casilla</p>
                   </div>
                   <div className="flex flex-wrap items-center gap-2.5">
-                    <span className="badge-warning">{filteredRcs.length} registros</span>
+                    <span className="badge-warning">
+                      {hasActiveRcFilter
+                        ? `${filteredRcs.length} de ${representantesCasilla.length} registros`
+                        : `${representantesCasilla.length} registros`}
+                    </span>
                     <button
                       type="button"
                       onClick={handleExportRcCsv}
@@ -2022,34 +2124,129 @@ export default function App() {
                   </div>
                 </div>
 
+                {/* Filtros rápidos de RC */}
+                <div className="flex flex-col sm:flex-row gap-3">
+                  <div className="relative flex-1">
+                    <Search className="w-4 h-4 text-surface-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      className="input-field pl-9"
+                      placeholder="Buscar por nombre, clave, CURP, teléfono, casilla o ruta..."
+                      value={searchTerm}
+                      onChange={e => setSearchTerm(e.target.value)}
+                    />
+                  </div>
+                  <select
+                    className="select-field sm:w-48"
+                    value={rcMunicipioFilter}
+                    onChange={e => setRcMunicipioFilter(e.target.value)}
+                  >
+                    <option value="">Todos los municipios</option>
+                    {[...municipios]
+                      .sort((a, b) => (a.municipio || '').localeCompare(b.municipio || ''))
+                      .map(m => (
+                        <option key={m.id} value={String(m.id)}>
+                          {m.municipio}
+                        </option>
+                      ))}
+                  </select>
+                  <select
+                    className="select-field sm:w-36"
+                    value={rcDfFilter}
+                    onChange={e => setRcDfFilter(e.target.value)}
+                  >
+                    <option value="">Todos los DF</option>
+                    {[...distritosFederales]
+                      .sort((a, b) => Number(a.df || 0) - Number(b.df || 0))
+                      .map(d => (
+                        <option key={d.id} value={String(d.id)}>
+                          DF {d.df}
+                        </option>
+                      ))}
+                  </select>
+                  <select
+                    className="select-field sm:w-36"
+                    value={rcDlFilter}
+                    onChange={e => setRcDlFilter(e.target.value)}
+                  >
+                    <option value="">Todos los DL</option>
+                    {[...distritosLocales]
+                      .sort((a, b) => Number(a.dl || 0) - Number(b.dl || 0))
+                      .map(d => (
+                        <option key={d.id} value={String(d.id)}>
+                          DL {d.dl}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+
                 <div className="table-wrapper overflow-x-auto">
                   <table className="data-table">
                     <thead>
                       <tr>
-                        <th>Nombre Completo</th>
-                        <th>Casilla</th>
-                        <th>Tipo</th>
-                        <th>RG Responsable</th>
+                        <th>Nombre / Clave / CURP</th>
+                        <th>Contacto</th>
+                        <th>Casilla / Cargo</th>
+                        <th>Ruta / Municipio</th>
+                        <th>Distritos / RG</th>
                         {isAdmin && <th className="text-center">Acciones</th>}
                       </tr>
                     </thead>
                     <tbody>
                       {filteredRcs.map((rc) => {
                           const cas = casillas.find(c => String(c.casilla_id) === String(rc.casilla_id));
-                          
-                          // Buscar RG dinámicamente: RC -> Sección -> Ruta -> RG 
-                          const ruta = rutas.find(r => 
-                            Array.isArray(r.casillas_asignada) && 
-                            r.casillas_asignada.map(String).includes(String(rc.casilla_id))
-                          );
+                          const munId = String((rc as any).municipio_id || cas?.municipio || '');
+                          const munName = municipios.find(m => String(m.id) === munId)?.municipio || 'N/A';
+                          const dfObj = distritosFederales.find(d => String(d.id) === String(rc.df_id));
+                          const dlObj = distritosLocales.find(d => String(d.id) === String(rc.dl_id));
+                          const ruta =
+                            rutas.find(r =>
+                              Array.isArray(r.casillas_asignada) &&
+                              r.casillas_asignada.map(String).includes(String(rc.casilla_id))
+                            ) ||
+                            rutas.find(r => String(r.nombre_ruta || '').trim().toUpperCase() === String((rc as any).ruta || '').trim().toUpperCase());
                           const rg = ruta ? representantesGenerales.find(r => String(r.id) === String(ruta.representante_general_id)) : null;
+                          const rutaLabel = (rc as any).ruta || ruta?.nombre_ruta || 'Sin ruta';
+                          const numRuta = (rc as any).numero_ruta ? ` (#${(rc as any).numero_ruta})` : '';
 
                           return (
                             <tr key={rc.id}>
-                              <td><span className="font-semibold text-surface-800 uppercase">{rc.nombre} {rc.apellido_paterno}</span></td>
-                              <td><span className="font-semibold text-inst-600 text-xs">{cas?.casilla || 'N/A'}</span></td>
-                              <td><span className="text-xs text-surface-500">{rc.tipo_nombramiento}</span></td>
-                              <td><span className="text-xs text-surface-600">{rg ? `${rg.nombre} ${rg.apellido_paterno}` : 'Sin asignar'}</span></td>
+                              <td>
+                                <div className="flex flex-col">
+                                  <span className="font-semibold text-surface-800 uppercase">{rc.nombre} {rc.apellido_paterno} {rc.apellido_materno || ''}</span>
+                                  <span className="text-[11px] font-mono text-surface-500">{rc.clave_elector || ''}</span>
+                                  {(rc as any).curp && <span className="text-[10px] font-mono text-surface-400">{(rc as any).curp}</span>}
+                                </div>
+                              </td>
+                              <td>
+                                <div className="flex flex-col">
+                                  <span className="text-xs font-mono text-surface-700">{rc.telefono || 'N/A'}</span>
+                                  <span className="text-[11px] text-surface-400">{rc.correo_electronico || 'Sin correo'}</span>
+                                </div>
+                              </td>
+                              <td>
+                                <div className="flex flex-col">
+                                  <span className="font-semibold text-inst-600 text-xs">{cas?.casilla || 'N/A'}</span>
+                                  <span className="text-[11px] text-surface-500">{rc.tipo_nombramiento}</span>
+                                </div>
+                              </td>
+                              <td>
+                                <div className="flex flex-col">
+                                  <span className="text-xs font-medium text-surface-700">{rutaLabel}{numRuta}</span>
+                                  <span className="text-[11px] text-surface-400">{munName}{rc.seccion_id ? ` · Sec. ${rc.seccion_id}` : ''}</span>
+                                </div>
+                              </td>
+                              <td>
+                                <div className="flex flex-col gap-1">
+                                  <div className="flex flex-wrap gap-1">
+                                    <span className="badge-info">DF {dfObj?.df || 'N/A'}</span>
+                                    <span className="badge-success">DL {dlObj?.dl || 'N/A'}</span>
+                                  </div>
+                                  <span className="text-[11px] text-surface-500">
+                                    RG: {rg ? `${rg.nombre} ${rg.apellido_paterno}` : 'Sin asignar'}
+                                  </span>
+                                </div>
+                              </td>
                               {isAdmin && (
                                 <td className="text-center">
                                   <div className="flex items-center justify-center gap-1">
@@ -2061,6 +2258,13 @@ export default function App() {
                             </tr>
                           );
                         })}
+                      {filteredRcs.length === 0 && (
+                        <tr>
+                          <td colSpan={isAdmin ? 6 : 5} className="text-center py-12 text-sm text-surface-400">
+                            No hay representantes de casilla que coincidan con los filtros aplicados.
+                          </td>
+                        </tr>
+                      )}
                     </tbody>
                   </table>
                 </div>

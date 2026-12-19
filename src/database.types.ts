@@ -117,6 +117,14 @@ export interface Database {
           tipo_nombramiento: Database["public"]["Enums"]["tipo_nombramiento"]
           tipo_propaganda: Database["public"]["Enums"]["tipo_propaganda"] | null
           capturista_id: number | null
+          curp?: string | null
+          municipio_id?: number | string | null
+          ruta?: string | null
+          numero_ruta?: string | null
+          fecha_captura?: string | null
+          banco?: string | null
+          clabe?: string | null
+          capturado_por?: string | null
         }
         Insert: {
           apellido_materno?: string | null

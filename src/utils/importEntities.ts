@@ -377,8 +377,12 @@ const RC_HEADERS: Record<string, string> = {
   cargo: 'tipo_nombramiento',
   df: 'df',
   dfid: 'df',
+  distritofederal: 'df',
+  distritosfederales: 'df',
   dl: 'dl',
   dlid: 'dl',
+  distritolocal: 'dl',
+  distritoslocales: 'dl',
   seccion: 'seccion_id',
   seccionid: 'seccion_id',
   celular: 'telefono',
@@ -395,14 +399,26 @@ const RC_HEADERS: Record<string, string> = {
   colonia: 'colonia',
   cp: 'codigo_postal',
   codigopostal: 'codigo_postal',
+  ruta: 'ruta',
+  nombreruta: 'ruta',
+  numeroderuta: 'numero_ruta',
+  numeroruta: 'numero_ruta',
+  numruta: 'numero_ruta',
   capturista: 'capturado_por',
   capturadopor: 'capturado_por',
+  fechacaptura: 'fecha_captura',
+  banco: 'banco',
+  clabe: 'clabe',
+  curp: 'curp',
+  estado: 'estado',
 };
 
 function normalizeNombramiento(raw: string): string {
   const u = normalizeText(raw).replace(/\s+/g, ' ');
-  if (u === 'PROPIETARIO 1' || u === 'P1') return 'Propietario 1';
-  if (u === 'SUPLENTE 1' || u === 'S1') return 'Suplente 1';
+  if (u === 'RCP1' || u === 'PROPIETARIO 1' || u === 'P1') return 'Propietario 1';
+  if (u === 'RCP2' || u === 'PROPIETARIO 2' || u === 'P2') return 'Propietario 2';
+  if (u === 'RCS1' || u === 'SUPLENTE 1' || u === 'S1') return 'Suplente 1';
+  if (u === 'RCS2' || u === 'SUPLENTE 2' || u === 'S2') return 'Suplente 2';
   if (u === 'SUPLENTE' || u === 'S') return 'Suplente';
   return 'Propietario';
 }
@@ -457,19 +473,26 @@ function analyzeRcMatrix(
     if (!apellido_paterno) errors.push('Apellido paterno vacío.');
 
     const mun = resolveMunicipio(get(raw, 'municipio'), maps.munByName, maps.munNameById);
-    const casRaw = normalizeText(get(raw, 'casilla')).replace(/\s+/g, ' ');
+    const seccionRaw = get(raw, 'seccion_id');
+    const casRawInput = normalizeText(get(raw, 'casilla')).replace(/\s+/g, ' ');
+    // Si la columna CASILLA viene solo como tipo ("B", "C1", "C2", etc.) y existe SECCION, combinarlas ("55 B", "88 C1")
+    const casLookupName =
+      casRawInput && seccionRaw && !/^\d/.test(casRawInput)
+        ? `${seccionRaw.trim()} ${casRawInput}`
+        : casRawInput;
+
     let matchedCas: Casilla | undefined;
-    if (casRaw) {
-      if (/^\d+$/.test(casRaw) && maps.casById.has(casRaw)) {
-        matchedCas = maps.casById.get(casRaw);
+    if (casLookupName) {
+      if (/^\d+$/.test(casLookupName) && maps.casById.has(casLookupName)) {
+        matchedCas = maps.casById.get(casLookupName);
       } else {
-        matchedCas = mun.id ? maps.casByMunAndName.get(`${mun.id}|${casRaw}`) : undefined;
+        matchedCas = mun.id ? maps.casByMunAndName.get(`${mun.id}|${casLookupName}`) : undefined;
         if (!matchedCas) {
-          const list = maps.casByNameOnly.get(casRaw) || [];
+          const list = maps.casByNameOnly.get(casLookupName) || [];
           if (list.length === 1) matchedCas = list[0];
         }
       }
-      if (!matchedCas) warnings.push(`Casilla "${casRaw}" no encontrada en catálogo.`);
+      if (!matchedCas) warnings.push(`Casilla "${casLookupName}" no encontrada en catálogo.`);
     }
 
     const dfNum = get(raw, 'df') ? parseInt(get(raw, 'df'), 10) : matchedCas ? Number(matchedCas.df) : NaN;
@@ -477,23 +500,40 @@ function analyzeRcMatrix(
     const dfId = !isNaN(dfNum) ? maps.dfByNum.get(dfNum) || '' : '';
     const dlId = !isNaN(dlNum) ? maps.dlByNum.get(dlNum) || '' : '';
     const seccionFromCas = matchedCas ? parseInt(String(matchedCas.casilla).split(' ')[0], 10) : NaN;
-    const seccion_id = get(raw, 'seccion_id') || (!isNaN(seccionFromCas) ? String(seccionFromCas) : '');
+    const seccion_id = seccionRaw || (!isNaN(seccionFromCas) ? String(seccionFromCas) : '');
     const tipo_nombramiento = normalizeNombramiento(get(raw, 'tipo_nombramiento'));
     const telefono = get(raw, 'telefono').replace(/\D/g, '');
     const correo_electronico = get(raw, 'correo_electronico');
+    const curp = get(raw, 'curp').toUpperCase().replace(/\s+/g, '');
+    const ruta = get(raw, 'ruta').toUpperCase();
+    const numero_ruta = get(raw, 'numero_ruta').toUpperCase();
+    const fecha_captura = get(raw, 'fecha_captura');
+    const banco = get(raw, 'banco').toUpperCase();
+    const clabe = get(raw, 'clabe').replace(/\D/g, '');
+
+    if (clabe && clabe.length !== 18) {
+      warnings.push(`CLABE bancaria con ${clabe.length} dígitos.`);
+    }
 
     const payload: Record<string, any> = {
       clave_elector,
+      curp,
       nombre,
       apellido_paterno,
       apellido_materno,
       casilla_id: matchedCas ? String(matchedCas.casilla_id) : '',
       tipo_nombramiento,
+      municipio_id: mun.id || (matchedCas ? String(matchedCas.municipio) : ''),
       df_id: dfId,
       dl_id: dlId,
       seccion_id,
+      ruta,
+      numero_ruta,
       telefono,
       correo_electronico,
+      fecha_captura,
+      banco,
+      clabe,
       numero_credencial: get(raw, 'numero_credencial').toUpperCase(),
       cic: get(raw, 'cic').toUpperCase(),
       calle: get(raw, 'calle').toUpperCase(),
@@ -511,13 +551,21 @@ function analyzeRcMatrix(
           ['nombre', 'Nombre', existing.nombre, payload.nombre],
           ['apellido_paterno', 'A. Paterno', existing.apellido_paterno, payload.apellido_paterno],
           ['apellido_materno', 'A. Materno', existing.apellido_materno, payload.apellido_materno],
+          ['curp', 'CURP', existing.curp, payload.curp],
           ['casilla_id', 'Casilla', existing.casilla_id, payload.casilla_id],
-          ['tipo_nombramiento', 'Tipo', existing.tipo_nombramiento, payload.tipo_nombramiento],
+          ['tipo_nombramiento', 'Cargo/Tipo', existing.tipo_nombramiento, payload.tipo_nombramiento],
+          ['municipio_id', 'Municipio', existing.municipio_id, payload.municipio_id],
           ['df_id', 'DF', existing.df_id, payload.df_id],
           ['dl_id', 'DL', existing.dl_id, payload.dl_id],
           ['seccion_id', 'Sección', existing.seccion_id, payload.seccion_id],
+          ['ruta', 'Ruta', existing.ruta, payload.ruta],
+          ['numero_ruta', 'Núm. Ruta', existing.numero_ruta, payload.numero_ruta],
           ['telefono', 'Teléfono', existing.telefono, payload.telefono],
           ['correo_electronico', 'Correo', existing.correo_electronico, payload.correo_electronico],
+          ['banco', 'Banco', existing.banco, payload.banco],
+          ['clabe', 'CLABE', existing.clabe, payload.clabe],
+          ['fecha_captura', 'Fecha Captura', existing.fecha_captura, payload.fecha_captura],
+          ['capturado_por', 'Capturista', existing.capturado_por, payload.capturado_por],
         ])
       : [];
 
@@ -532,7 +580,7 @@ function analyzeRcMatrix(
       subtitle: clave_elector || 'SIN CLAVE',
       municipioLabel: mun.name || (matchedCas ? maps.munNameById.get(String(matchedCas.municipio)) || '' : 'N/A'),
       distritosLabel: `DF ${!isNaN(dfNum) ? dfNum : '?'} · DL ${!isNaN(dlNum) ? dlNum : '?'}`,
-      extraLabel: `${matchedCas ? matchedCas.casilla : casRaw || 'Sin casilla'} · ${tipo_nombramiento}`,
+      extraLabel: `${matchedCas ? matchedCas.casilla : casLookupName || 'Sin casilla'} · ${tipo_nombramiento}${ruta ? ` · ${ruta}` : ''}`,
       changedFields,
       warnings,
       errors,
