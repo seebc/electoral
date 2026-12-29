@@ -1165,9 +1165,42 @@ export default function App() {
                       </div>
                     </div>
 
+                    {(() => {
+                      const filteredOpRcs = representantesCasilla
+                        .filter(rc => {
+                          const cas = casillas.find(c => String(c.casilla_id) === String(rc.casilla_id));
+                          const ruta =
+                            rutas.find(r =>
+                              Array.isArray(r.casillas_asignada) &&
+                              r.casillas_asignada.map(String).includes(String(rc.casilla_id))
+                            ) ||
+                            rutas.find(r => String(r.nombre_ruta || '').trim().toUpperCase() === String((rc as any).ruta || '').trim().toUpperCase());
+                          if (reporteOpTipo === 'rg') {
+                            const rgIdFromRuta = ruta?.representante_general_id;
+                            const rgFromRutaName = !rgIdFromRuta && (rc as any).ruta
+                              ? representantesGenerales.find(g => String((g as any).ruta || '').trim().toUpperCase() === String((rc as any).ruta || '').trim().toUpperCase())?.id
+                              : undefined;
+                            return String(rgIdFromRuta || rgFromRutaName || '') === reporteOpValor;
+                          }
+                          if (reporteOpTipo === 'municipio') return String((rc as any).municipio_id || cas?.municipio || '') === reporteOpValor;
+                          if (reporteOpTipo === 'df') return String(rc.df_id || cas?.df || '') === reporteOpValor;
+                          if (reporteOpTipo === 'dl') return String(rc.dl_id || cas?.dl || '') === reporteOpValor;
+                          return false;
+                        })
+                        .sort((a, b) => {
+                          const secA = Number(a.seccion_id) || parseInt(String(casillas.find(c => String(c.casilla_id) === String(a.casilla_id))?.casilla || ''), 10) || 0;
+                          const secB = Number(b.seccion_id) || parseInt(String(casillas.find(c => String(c.casilla_id) === String(b.casilla_id))?.casilla || ''), 10) || 0;
+                          if (secA !== secB) return secA - secB;
+                          const casA = casillas.find(c => String(c.casilla_id) === String(a.casilla_id))?.casilla || '';
+                          const casB = casillas.find(c => String(c.casilla_id) === String(b.casilla_id))?.casilla || '';
+                          return String(casA).localeCompare(String(casB), undefined, { numeric: true, sensitivity: 'base' });
+                        });
+
+                      return (
                     <table className="data-table">
                        <thead>
                           <tr>
+                             <th>Sección</th>
                              <th>Casilla</th>
                              {reporteOpTipo !== 'rg' && <th>RG</th>}
                              <th>Nombre del Representante</th>
@@ -1178,37 +1211,32 @@ export default function App() {
                           </tr>
                        </thead>
                        <tbody>
-                          {representantesCasilla
-                            .filter(rc => {
-                              const cas = casillas.find(c => String(c.casilla_id) === String(rc.casilla_id));
-                              if (reporteOpTipo === 'rg') {
-                                const ruta = rutas.find(r => 
-                                  Array.isArray(r.casillas_asignada) && 
-                                  r.casillas_asignada.map(String).includes(String(rc.casilla_id))
-                                );
-                                return String(ruta?.representante_general_id || '') === reporteOpValor;
-                              }
-                              if (reporteOpTipo === 'municipio') return String(cas?.municipio || '') === reporteOpValor;
-                              if (reporteOpTipo === 'df') return String(rc.df_id) === reporteOpValor;
-                              if (reporteOpTipo === 'dl') return String(rc.dl_id) === reporteOpValor;
-                              return false;
-                            })
-                            .sort((a,b) => {
-                              const casA = casillas.find(c => c.casilla_id === a.casilla_id)?.casilla || '';
-                              const casB = casillas.find(c => c.casilla_id === b.casilla_id)?.casilla || '';
-                              return (casA || '').localeCompare(casB || '', undefined, {numeric: true, sensitivity: 'base'});
-                            })
-                            .map(rc => {
-                               const cas = casillas.find(c => c.casilla_id === rc.casilla_id);
-                               const ruta = rutas.find(r => 
-                                 Array.isArray(r.casillas_asignada) && 
-                                 r.casillas_asignada.map(String).includes(String(rc.casilla_id))
-                               );
-                               const rg = ruta ? representantesGenerales.find(r => String(r.id) === String(ruta.representante_general_id)) : null;
+                          {filteredOpRcs.map(rc => {
+                               const cas = casillas.find(c => String(c.casilla_id) === String(rc.casilla_id));
+                               const ruta =
+                                 rutas.find(r =>
+                                   Array.isArray(r.casillas_asignada) &&
+                                   r.casillas_asignada.map(String).includes(String(rc.casilla_id))
+                                 ) ||
+                                 rutas.find(r => String(r.nombre_ruta || '').trim().toUpperCase() === String((rc as any).ruta || '').trim().toUpperCase());
+                               const rg =
+                                 (ruta ? representantesGenerales.find(r => String(r.id) === String(ruta.representante_general_id)) : null) ||
+                                 ((rc as any).ruta
+                                   ? representantesGenerales.find(r => String((r as any).ruta || '').trim().toUpperCase() === String((rc as any).ruta || '').trim().toUpperCase())
+                                   : null);
+                               const seccionNum =
+                                 (rc.seccion_id && String(rc.seccion_id) !== '0' ? String(rc.seccion_id) : '') ||
+                                 (cas?.casilla && /^\d+/.test(String(cas.casilla)) ? String(cas.casilla).match(/^\d+/)?.[0] || '' : '');
+                               const casillaLabel = cas?.casilla
+                                 ? (/^\d/.test(String(cas.casilla)) || !seccionNum
+                                     ? String(cas.casilla)
+                                     : `${seccionNum} ${cas.casilla}`)
+                                 : (seccionNum ? `Sec. ${seccionNum}` : 'N/A');
 
                                return (
                                  <tr key={rc.id}>
-                                   <td><span className="font-semibold text-surface-900 whitespace-nowrap text-xs">{cas?.casilla || 'N/A'}</span></td>
+                                   <td><span className="font-mono font-semibold text-surface-700 text-xs">{seccionNum || '—'}</span></td>
+                                   <td><span className="font-semibold text-surface-900 whitespace-nowrap text-xs">{casillaLabel}</span></td>
                                    {reporteOpTipo !== 'rg' && (
                                      <td><span className="text-xs text-surface-600 uppercase font-medium">{rg ? `${rg.nombre} ${rg.apellido_paterno}` : 'Sin asignar'}</span></td>
                                    )}
@@ -1220,26 +1248,17 @@ export default function App() {
                                  </tr>
                                );
                             })}
-                          {representantesCasilla.filter(rc => {
-                              if (reporteOpTipo === 'rg') {
-                                const ruta = rutas.find(r => 
-                                  Array.isArray(r.casillas_asignada) && 
-                                  r.casillas_asignada.map(String).includes(String(rc.casilla_id))
-                                );
-                                return String(ruta?.representante_general_id) === reporteOpValor;
-                              }
-                              if (reporteOpTipo === 'df') return String(rc.df_id) === reporteOpValor;
-                              if (reporteOpTipo === 'dl') return String(rc.dl_id) === reporteOpValor;
-                              return false;
-                          }).length === 0 && (
+                          {filteredOpRcs.length === 0 && (
                             <tr>
-                              <td colSpan={6} className="text-center py-12">
+                              <td colSpan={reporteOpTipo !== 'rg' ? 8 : 7} className="text-center py-12">
                                  <p className="text-sm text-surface-400">Sin registros que coincidan con la selección</p>
                               </td>
                             </tr>
                           )}
                        </tbody>
                     </table>
+                      );
+                    })()}
                   </div>
                 ) : (
                   <div className="card border-dashed border-2 py-20 flex flex-col items-center gap-4 text-center">
