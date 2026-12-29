@@ -34,6 +34,7 @@ import { toast, Toaster } from 'react-hot-toast';
 import { Tables } from './database.types';
 import { ImportarGenerales } from './components/ImportarGenerales';
 import { ImportarEntidad } from './components/ImportarEntidad';
+import { exportReporteToExcel, exportReporteToPdf, type ReporteOperativoRow } from './utils/exportReporte';
 
 type Casilla = Tables<'casillas'>;
 type DistritoFederal = Tables<'df'>;
@@ -1086,21 +1087,145 @@ export default function App() {
             )}
 
             {/* ============ REPORTE OPERATIVO ============ */}
-            {activeTab === 'reporte_rutas' && (
+            {activeTab === 'reporte_rutas' && (() => {
+              const selectedOpTitle =
+                reporteOpTipo === 'rg'
+                  ? `RG: ${representantesGenerales.find(r => String(r.id) === reporteOpValor)?.nombre || ''} ${representantesGenerales.find(r => String(r.id) === reporteOpValor)?.apellido_paterno || ''}`.trim()
+                  : reporteOpTipo === 'municipio'
+                    ? `Municipio: ${municipios.find(m => String(m.id) === reporteOpValor)?.municipio || ''}`
+                    : reporteOpTipo === 'df'
+                      ? `Distrito Federal ${distritosFederales.find(d => String(d.id) === reporteOpValor)?.df || ''}`
+                      : `Distrito Local ${distritosLocales.find(d => String(d.id) === reporteOpValor)?.dl || ''}`;
+
+              const filteredOpRcs = reporteOpValor
+                ? representantesCasilla
+                    .filter(rc => {
+                      const cas = casillas.find(c => String(c.casilla_id) === String(rc.casilla_id));
+                      const ruta =
+                        rutas.find(r =>
+                          Array.isArray(r.casillas_asignada) &&
+                          r.casillas_asignada.map(String).includes(String(rc.casilla_id))
+                        ) ||
+                        rutas.find(r => String(r.nombre_ruta || '').trim().toUpperCase() === String((rc as any).ruta || '').trim().toUpperCase());
+                      if (reporteOpTipo === 'rg') {
+                        const rgIdFromRuta = ruta?.representante_general_id;
+                        const rgFromRutaName = !rgIdFromRuta && (rc as any).ruta
+                          ? representantesGenerales.find(g => String((g as any).ruta || '').trim().toUpperCase() === String((rc as any).ruta || '').trim().toUpperCase())?.id
+                          : undefined;
+                        return String(rgIdFromRuta || rgFromRutaName || '') === reporteOpValor;
+                      }
+                      if (reporteOpTipo === 'municipio') return String((rc as any).municipio_id || cas?.municipio || '') === reporteOpValor;
+                      if (reporteOpTipo === 'df') return String(rc.df_id || cas?.df || '') === reporteOpValor;
+                      if (reporteOpTipo === 'dl') return String(rc.dl_id || cas?.dl || '') === reporteOpValor;
+                      return false;
+                    })
+                    .sort((a, b) => {
+                      const secA = Number(a.seccion_id) || parseInt(String(casillas.find(c => String(c.casilla_id) === String(a.casilla_id))?.casilla || ''), 10) || 0;
+                      const secB = Number(b.seccion_id) || parseInt(String(casillas.find(c => String(c.casilla_id) === String(b.casilla_id))?.casilla || ''), 10) || 0;
+                      if (secA !== secB) return secA - secB;
+                      const casA = casillas.find(c => String(c.casilla_id) === String(a.casilla_id))?.casilla || '';
+                      const casB = casillas.find(c => String(c.casilla_id) === String(b.casilla_id))?.casilla || '';
+                      return String(casA).localeCompare(String(casB), undefined, { numeric: true, sensitivity: 'base' });
+                    })
+                : [];
+
+              const reporteRows: ReporteOperativoRow[] = filteredOpRcs.map(rc => {
+                const cas = casillas.find(c => String(c.casilla_id) === String(rc.casilla_id));
+                const ruta =
+                  rutas.find(r =>
+                    Array.isArray(r.casillas_asignada) &&
+                    r.casillas_asignada.map(String).includes(String(rc.casilla_id))
+                  ) ||
+                  rutas.find(r => String(r.nombre_ruta || '').trim().toUpperCase() === String((rc as any).ruta || '').trim().toUpperCase());
+                const rg =
+                  (ruta ? representantesGenerales.find(r => String(r.id) === String(ruta.representante_general_id)) : null) ||
+                  ((rc as any).ruta
+                    ? representantesGenerales.find(r => String((r as any).ruta || '').trim().toUpperCase() === String((rc as any).ruta || '').trim().toUpperCase())
+                    : null);
+                const seccionNum =
+                  (rc.seccion_id && String(rc.seccion_id) !== '0' ? String(rc.seccion_id) : '') ||
+                  (cas?.casilla && /^\d+/.test(String(cas.casilla)) ? String(cas.casilla).match(/^\d+/)?.[0] || '' : '');
+                const casillaLabel = cas?.casilla
+                  ? (/^\d/.test(String(cas.casilla)) || !seccionNum
+                      ? String(cas.casilla)
+                      : `${seccionNum} ${cas.casilla}`)
+                  : (seccionNum ? `Sec. ${seccionNum}` : 'N/A');
+                return {
+                  seccion: seccionNum || '—',
+                  casilla: casillaLabel,
+                  rg: rg ? `${rg.nombre} ${rg.apellido_paterno}` : 'Sin asignar',
+                  nombre: `${rc.nombre || ''} ${rc.apellido_paterno || ''} ${rc.apellido_materno || ''}`.trim(),
+                  tipo: rc.tipo_nombramiento || '',
+                  celular: rc.telefono || '—',
+                  correo: rc.correo_electronico || '—',
+                  ubicacion: cas?.ubicación || '—',
+                };
+              });
+
+              const fechaIso = new Date().toISOString().slice(0, 10);
+              const exportMeta = {
+                title: selectedOpTitle,
+                filenameBase: `listado_operativo_${sanitizeFilenamePart(selectedOpTitle) || reporteOpTipo}_${fechaIso}`,
+                includeRgColumn: reporteOpTipo !== 'rg',
+              };
+
+              return (
               <div className="space-y-6 animate-fade-in-up">
                 <div className="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-4 no-print">
                   <div>
                     <h1 className="text-2xl font-bold text-surface-900">Listados Operativos</h1>
                     <p className="text-surface-500 text-sm mt-1">Formato de campo — Tamaño carta</p>
                   </div>
-                  <button 
-                    onClick={() => window.print()} 
-                    disabled={!reporteOpValor}
-                    className="btn-primary"
-                  >
-                    <Printer className="w-4 h-4" />
-                    Imprimir Listado
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        if (reporteRows.length === 0) {
+                          toast.error('No hay registros para exportar');
+                          return;
+                        }
+                        try {
+                          await exportReporteToExcel(reporteRows, exportMeta);
+                          toast.success(`Excel exportado (${reporteRows.length} registros)`);
+                        } catch (e: any) {
+                          toast.error('Error al exportar Excel: ' + (e?.message || ''));
+                        }
+                      }}
+                      disabled={!reporteOpValor || reporteRows.length === 0}
+                      className="btn-ghost border border-emerald-300 text-emerald-700 hover:bg-emerald-50 disabled:opacity-50"
+                    >
+                      <Download className="w-4 h-4" />
+                      Exportar Excel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (reporteRows.length === 0) {
+                          toast.error('No hay registros para exportar');
+                          return;
+                        }
+                        try {
+                          exportReporteToPdf(reporteRows, exportMeta);
+                          toast.success(`PDF exportado (${reporteRows.length} registros)`);
+                        } catch (e: any) {
+                          toast.error('Error al exportar PDF: ' + (e?.message || ''));
+                        }
+                      }}
+                      disabled={!reporteOpValor || reporteRows.length === 0}
+                      className="btn-ghost border border-rose-300 text-rose-700 hover:bg-rose-50 disabled:opacity-50"
+                    >
+                      <FileText className="w-4 h-4" />
+                      Exportar PDF
+                    </button>
+                    <button 
+                      onClick={() => window.print()} 
+                      disabled={!reporteOpValor}
+                      className="btn-primary disabled:opacity-50"
+                    >
+                      <Printer className="w-4 h-4" />
+                      Imprimir Listado
+                    </button>
+                  </div>
                 </div>
 
                 <div className="card p-6 no-print">
@@ -1165,38 +1290,6 @@ export default function App() {
                       </div>
                     </div>
 
-                    {(() => {
-                      const filteredOpRcs = representantesCasilla
-                        .filter(rc => {
-                          const cas = casillas.find(c => String(c.casilla_id) === String(rc.casilla_id));
-                          const ruta =
-                            rutas.find(r =>
-                              Array.isArray(r.casillas_asignada) &&
-                              r.casillas_asignada.map(String).includes(String(rc.casilla_id))
-                            ) ||
-                            rutas.find(r => String(r.nombre_ruta || '').trim().toUpperCase() === String((rc as any).ruta || '').trim().toUpperCase());
-                          if (reporteOpTipo === 'rg') {
-                            const rgIdFromRuta = ruta?.representante_general_id;
-                            const rgFromRutaName = !rgIdFromRuta && (rc as any).ruta
-                              ? representantesGenerales.find(g => String((g as any).ruta || '').trim().toUpperCase() === String((rc as any).ruta || '').trim().toUpperCase())?.id
-                              : undefined;
-                            return String(rgIdFromRuta || rgFromRutaName || '') === reporteOpValor;
-                          }
-                          if (reporteOpTipo === 'municipio') return String((rc as any).municipio_id || cas?.municipio || '') === reporteOpValor;
-                          if (reporteOpTipo === 'df') return String(rc.df_id || cas?.df || '') === reporteOpValor;
-                          if (reporteOpTipo === 'dl') return String(rc.dl_id || cas?.dl || '') === reporteOpValor;
-                          return false;
-                        })
-                        .sort((a, b) => {
-                          const secA = Number(a.seccion_id) || parseInt(String(casillas.find(c => String(c.casilla_id) === String(a.casilla_id))?.casilla || ''), 10) || 0;
-                          const secB = Number(b.seccion_id) || parseInt(String(casillas.find(c => String(c.casilla_id) === String(b.casilla_id))?.casilla || ''), 10) || 0;
-                          if (secA !== secB) return secA - secB;
-                          const casA = casillas.find(c => String(c.casilla_id) === String(a.casilla_id))?.casilla || '';
-                          const casB = casillas.find(c => String(c.casilla_id) === String(b.casilla_id))?.casilla || '';
-                          return String(casA).localeCompare(String(casB), undefined, { numeric: true, sensitivity: 'base' });
-                        });
-
-                      return (
                     <table className="data-table">
                        <thead>
                           <tr>
@@ -1211,44 +1304,21 @@ export default function App() {
                           </tr>
                        </thead>
                        <tbody>
-                          {filteredOpRcs.map(rc => {
-                               const cas = casillas.find(c => String(c.casilla_id) === String(rc.casilla_id));
-                               const ruta =
-                                 rutas.find(r =>
-                                   Array.isArray(r.casillas_asignada) &&
-                                   r.casillas_asignada.map(String).includes(String(rc.casilla_id))
-                                 ) ||
-                                 rutas.find(r => String(r.nombre_ruta || '').trim().toUpperCase() === String((rc as any).ruta || '').trim().toUpperCase());
-                               const rg =
-                                 (ruta ? representantesGenerales.find(r => String(r.id) === String(ruta.representante_general_id)) : null) ||
-                                 ((rc as any).ruta
-                                   ? representantesGenerales.find(r => String((r as any).ruta || '').trim().toUpperCase() === String((rc as any).ruta || '').trim().toUpperCase())
-                                   : null);
-                               const seccionNum =
-                                 (rc.seccion_id && String(rc.seccion_id) !== '0' ? String(rc.seccion_id) : '') ||
-                                 (cas?.casilla && /^\d+/.test(String(cas.casilla)) ? String(cas.casilla).match(/^\d+/)?.[0] || '' : '');
-                               const casillaLabel = cas?.casilla
-                                 ? (/^\d/.test(String(cas.casilla)) || !seccionNum
-                                     ? String(cas.casilla)
-                                     : `${seccionNum} ${cas.casilla}`)
-                                 : (seccionNum ? `Sec. ${seccionNum}` : 'N/A');
-
-                               return (
-                                 <tr key={rc.id}>
-                                   <td><span className="font-mono font-semibold text-surface-700 text-xs">{seccionNum || '—'}</span></td>
-                                   <td><span className="font-semibold text-surface-900 whitespace-nowrap text-xs">{casillaLabel}</span></td>
+                          {reporteRows.map((row, idx) => (
+                                 <tr key={filteredOpRcs[idx]?.id ?? idx}>
+                                   <td><span className="font-mono font-semibold text-surface-700 text-xs">{row.seccion}</span></td>
+                                   <td><span className="font-semibold text-surface-900 whitespace-nowrap text-xs">{row.casilla}</span></td>
                                    {reporteOpTipo !== 'rg' && (
-                                     <td><span className="text-xs text-surface-600 uppercase font-medium">{rg ? `${rg.nombre} ${rg.apellido_paterno}` : 'Sin asignar'}</span></td>
+                                     <td><span className="text-xs text-surface-600 uppercase font-medium">{row.rg}</span></td>
                                    )}
-                                   <td><span className="font-semibold text-surface-800 uppercase text-xs">{rc.nombre} {rc.apellido_paterno} {rc.apellido_materno || ''}</span></td>
-                                   <td><span className="text-xs text-surface-500">{rc.tipo_nombramiento}</span></td>
-                                   <td><span className="text-xs font-medium text-inst-600 font-mono">{rc.telefono || '—'}</span></td>
-                                   <td><span className="text-xs text-surface-400 truncate max-w-[150px] inline-block">{rc.correo_electronico || '—'}</span></td>
-                                   <td><span className="text-[10px] text-surface-500 italic">{cas?.ubicación || '—'}</span></td>
+                                   <td><span className="font-semibold text-surface-800 uppercase text-xs">{row.nombre}</span></td>
+                                   <td><span className="text-xs text-surface-500">{row.tipo}</span></td>
+                                   <td><span className="text-xs font-medium text-inst-600 font-mono">{row.celular}</span></td>
+                                   <td><span className="text-xs text-surface-400 truncate max-w-[150px] inline-block">{row.correo}</span></td>
+                                   <td><span className="text-[10px] text-surface-500 italic">{row.ubicacion}</span></td>
                                  </tr>
-                               );
-                            })}
-                          {filteredOpRcs.length === 0 && (
+                               ))}
+                          {reporteRows.length === 0 && (
                             <tr>
                               <td colSpan={reporteOpTipo !== 'rg' ? 8 : 7} className="text-center py-12">
                                  <p className="text-sm text-surface-400">Sin registros que coincidan con la selección</p>
@@ -1257,8 +1327,6 @@ export default function App() {
                           )}
                        </tbody>
                     </table>
-                      );
-                    })()}
                   </div>
                 ) : (
                   <div className="card border-dashed border-2 py-20 flex flex-col items-center gap-4 text-center">
@@ -1272,7 +1340,8 @@ export default function App() {
                   </div>
                 )}
               </div>
-            )}
+              );
+            })()}
 
             {/* ============ LISTADO RG ============ */}
             {activeTab === 'importar_rg' && isAdmin && (
